@@ -574,6 +574,19 @@ impl RpcApp {
             RdpOutputEvent::AutoReconnected => {
                 info!("RDP session automatically reconnected");
             }
+            RdpOutputEvent::ServerRedirected { target } => {
+                info!(%target, "Server redirected the connection");
+            }
+            RdpOutputEvent::RdpeiInputState(state) => {
+                debug!(?state, "RDPEI input state changed");
+                // The server dropped the contacts with the channel state, so they are forgotten unsent.
+                // Suspension keeps them: their frames go out when the server resumes input.
+                if !state.touch {
+                    self.touch_frames.reset();
+                }
+                self.rdpei_input_state = state;
+                self.send_touch_frames();
+            }
             RdpOutputEvent::RailHandshake {
                 handshake_ex_flags,
                 initialization_message_count,

@@ -14,5 +14,6 @@ pub mod rdp;
 
 #[cfg(all(windows, feature = "clipboard"))]
 mod clipboard;
+mod redirection;
 
 mod ws;
