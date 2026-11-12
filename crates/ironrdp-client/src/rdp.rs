@@ -451,6 +451,8 @@ pub enum RdpInputEvent {
     DismissHoveringTouchContact {
         contact_id: u8,
     },
+    /// Requests a complete framebuffer update when desktop-update delivery is enabled.
+    RequestFullFrame,
     Close,
     #[cfg(feature = "clipboard")]
     Clipboard(ClipboardMessage),
@@ -2274,16 +2276,19 @@ async fn connect_direct(
         .map_err(|e| ironrdp_connector::custom_err!("get socket local address", e))?;
     let framed = ironrdp_tokio::TokioFramed::new(stream);
     #[cfg(feature = "udp")]
-    let enable_udp = config.udp_transport_enabled && !config.connector.enable_standard_rdp_security && {
-        #[cfg(feature = "vmconnect")]
-        {
-            config.vm_id().is_none()
-        }
-        #[cfg(not(feature = "vmconnect"))]
-        {
-            true
-        }
-    };
+    let enable_udp = config.direct_tcp_proxy.is_none()
+        && config.udp_transport_enabled
+        && !config.connector.enable_standard_rdp_security
+        && {
+            #[cfg(feature = "vmconnect")]
+            {
+                config.vm_id().is_none()
+            }
+            #[cfg(not(feature = "vmconnect"))]
+            {
+                true
+            }
+        };
     #[cfg(not(feature = "udp"))]
     let enable_udp = false;
     #[cfg(feature = "udp")]
@@ -2328,6 +2333,21 @@ async fn connect_direct(
 ///
 /// After a server redirection, the target's hosts are tried in order of preference.
 async fn tcp_connect_destination(config: &Config) -> ConnectorResult<TcpStream> {
+    if let Some(proxy) = &config.direct_tcp_proxy {
+        use tokio::io::AsyncWriteExt as _;
+
+        // The relay owns routing while the server destination supplies TLS/CredSSP identity.
+        // Relay failure must not fall back to a direct connection.
+        let mut stream = TcpStream::connect(proxy.address)
+            .await
+            .map_err(|e| ironrdp_connector::custom_err!("TCP connect", e))?;
+        stream
+            .write_all(&proxy.authentication)
+            .await
+            .map_err(|e| ironrdp_connector::custom_err!("TCP proxy authentication", e))?;
+        return Ok(stream);
+    }
+
     let port = config.destination.port();
     let hosts = config
         .redirection
@@ -2641,8 +2661,7 @@ where
     let (initial_stream, leftover_bytes) = framed.into_inner();
 
     // The UDP transport presents the same server certificate, so it is validated the same way.
-    let callback =
-        redirection_certificate_callback(config).or_else(|| config.certificate_validation_callback().cloned());
+    let callback = redirection_certificate_callback(config);
     let tls_upgrade = if let Some(callback) = callback.clone() {
         ironrdp_tls::upgrade_with_certificate_validation_callback_for_endpoint(
             initial_stream,
@@ -2748,27 +2767,29 @@ where
     Ok((connection_result, upgraded_framed, UdpTunnel::default()))
 }
 
-/// Validation callback that accepts the target certificate reported by a server redirection
-/// ([MS-RDPBCGR] 2.2.13.1.2), on top of the configured validation.
+/// Preserve an embedder's certificate decision before considering a server's target-certificate hint.
 ///
-/// Returns `None` when no target certificate is known or validation is disabled anyway.
+/// Without an embedder callback, accepts a target-certificate hint under strict validation.
+/// Returns `None` when neither callback nor applicable hint exists.
 ///
 /// [MS-RDPBCGR]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/
 fn redirection_certificate_callback(config: &Config) -> Option<ironrdp_tls::CertificateValidationCallback> {
+    // Embedders may bind exceptions to a known host or require explicit user approval.
+    // A certificate supplied by a redirecting server must not bypass that policy.
+    if let Some(callback) = config.certificate_validation_callback() {
+        return Some(callback.clone());
+    }
     let target_certificate = config.redirection.as_ref()?.target_certificate.clone()?;
     // The native-tls backend rejects validation callbacks, so it keeps ordinary strict validation.
     if cfg!(feature = "native-tls") || config.certificate_validation() != ironrdp_tls::CertificateValidation::Strict {
         return None;
     }
-    let fallback = config.certificate_validation_callback().cloned();
     Some(Arc::new(move |certificate: &[u8], endpoint: &str, error: &str| {
         if certificate == target_certificate.as_slice() {
             info!(%endpoint, %error, "Accepting the target certificate reported by the redirecting server");
             return true;
         }
-        fallback
-            .as_ref()
-            .is_some_and(|callback| callback(certificate, endpoint, error))
+        false
     }))
 }
 
@@ -3372,6 +3393,22 @@ fn pack_desktop_update(
         .ok_or_else(|| ironrdp_session::general_err!("packed desktop update is inconsistent"))
 }
 
+fn pack_full_desktop_update(image: &DecodedImage) -> SessionResult<DesktopUpdate> {
+    let width = NonZeroU16::new(image.width()).ok_or_else(|| ironrdp_session::general_err!("width is zero"))?;
+    let height = NonZeroU16::new(image.height()).ok_or_else(|| ironrdp_session::general_err!("height is zero"))?;
+    pack_desktop_update(
+        image,
+        width,
+        height,
+        InclusiveRectangle {
+            left: 0,
+            top: 0,
+            right: width.get() - 1,
+            bottom: height.get() - 1,
+        },
+    )
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "the active loop owns independent transport, input, clipboard, and cancellation sources"
@@ -3769,6 +3806,23 @@ async fn active_session(
                             }
                             None => ActiveSessionIteration::outputs(Vec::new()),
                         }
+                    }
+                    RdpInputEvent::RequestFullFrame => {
+                        if desktop_update_enabled {
+                            let update = pack_full_desktop_update(&image)?;
+                            if !send_active_output_event(
+                                output_event_sender,
+                                RdpOutputEvent::DesktopUpdate(update),
+                                close_receiver,
+                            )
+                            .await?
+                            {
+                                return Ok(RdpControlFlow::TerminatedGracefully(
+                                    GracefulDisconnectReason::UserInitiated,
+                                ));
+                            }
+                        }
+                        ActiveSessionIteration::outputs(Vec::new())
                     }
                     RdpInputEvent::Close => ActiveSessionIteration::outputs(active_stage.graceful_shutdown()?),
                     #[cfg(feature = "clipboard")]
@@ -4796,6 +4850,122 @@ mod tests {
             x_position: x,
             y_position: y,
         })
+    }
+
+    #[test]
+    fn full_desktop_update_covers_the_entire_framebuffer() {
+        let image = DecodedImage::new(PixelFormat::RgbA32, 3, 2);
+        let update = pack_full_desktop_update(&image).expect("valid full desktop update");
+
+        assert_eq!(update.width().get(), 3);
+        assert_eq!(update.height().get(), 2);
+        assert_eq!(
+            update.region(),
+            InclusiveRectangle {
+                left: 0,
+                top: 0,
+                right: 2,
+                bottom: 1,
+            }
+        );
+        assert_eq!(update.buffer(), &[0; 6]);
+    }
+
+    #[test]
+    fn redirect_certificate_hint_cannot_override_embedder_rejection() {
+        let mut config = crate::config::ConfigBuilder::new()
+            .with_destination(crate::config::Destination::from_parts("server.example", 3389))
+            .with_username("user")
+            .with_password("password")
+            .with_client_build(1)
+            .with_client_dir("C:\\")
+            .with_platform(ironrdp_pdu::rdp::capability_sets::MajorPlatformType::WINDOWS)
+            .with_client_name("client")
+            .with_certificate_validation(ironrdp_tls::CertificateValidation::Strict)
+            .with_certificate_validation_callback(Arc::new(|_, endpoint, _| {
+                assert_eq!(endpoint, "target.example:3389");
+                false
+            }))
+            .build()
+            .expect("valid configuration");
+        config.redirection = Some(crate::redirection::RedirectionHop {
+            target_certificate: Some(b"redirected-certificate".to_vec()),
+            ..Default::default()
+        });
+
+        // oracle: a configured certificate rejection must remain authoritative, even for an exact hint match.
+        let callback = redirection_certificate_callback(&config).expect("certificate callback");
+        assert!(!callback(b"redirected-certificate", "target.example:3389", "untrusted"));
+
+        config.certificate_validation_callback = None;
+        let callback = redirection_certificate_callback(&config).expect("server certificate hint");
+        assert!(callback(b"redirected-certificate", "target.example:3389", "untrusted"));
+        assert!(!callback(b"different-certificate", "target.example:3389", "untrusted"));
+    }
+
+    #[test]
+    fn loopback_route_rejects_redirection_without_changing_target_identity() {
+        let mut config = crate::config::ConfigBuilder::new()
+            .with_destination(crate::config::Destination::from_parts("server.example", 3389))
+            .with_direct_tcp_proxy("127.0.0.1:12345".parse().expect("relay"), b"token".to_vec())
+            .with_username("user")
+            .with_password("password")
+            .with_client_build(1)
+            .with_client_dir("C:\\")
+            .with_platform(ironrdp_pdu::rdp::capability_sets::MajorPlatformType::WINDOWS)
+            .with_client_name("client")
+            .build()
+            .expect("valid configuration");
+        let redirect = ServerRedirectionPdu {
+            target_fqdn: Some("target.example".to_owned()),
+            ..Default::default()
+        };
+
+        // oracle: the embedder's relay is bound to the original server, not a server-chosen target.
+        let error = crate::redirection::apply_server_redirection(&mut config, &redirect)
+            .expect_err("redirecting an embedder-owned relay must fail closed");
+        assert!(error.to_string().contains("loopback relay"));
+        assert_eq!(config.destination().name(), "server.example");
+        assert!(config.redirection.is_none());
+    }
+
+    #[tokio::test]
+    async fn loopback_route_sends_authentication_before_rdp_negotiation() {
+        use crate::config::{ConfigBuilder, Destination};
+        use crate::output_channel::output_channel;
+        use ironrdp_pdu::rdp::capability_sets::MajorPlatformType;
+        use tokio::io::AsyncReadExt as _;
+        use tokio::net::TcpListener;
+
+        // oracle: input the configured relay must receive these exact authentication bytes first.
+        let authentication = b"nyaterm-relay-regression";
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind relay");
+        let config = ConfigBuilder::new()
+            .with_destination(Destination::from_parts("127.0.0.2", 3389))
+            .with_direct_tcp_proxy(listener.local_addr().expect("relay address"), authentication.to_vec())
+            .with_username("user")
+            .with_password("password")
+            .with_client_build(1)
+            .with_client_dir("C:\\")
+            .with_platform(MajorPlatformType::WINDOWS)
+            .with_client_name("client")
+            .build()
+            .expect("build routed config");
+        let (output, _receiver) = output_channel(16);
+        let client = RdpClient::new(config, output);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::select! {
+                () = client.run() => panic!("client stopped before authenticating to relay"),
+                received = async {
+                    let (mut stream, _) = listener.accept().await.expect("accept relay connection");
+                    let mut bytes = vec![0; authentication.len()];
+                    stream.read_exact(&mut bytes).await.expect("read authentication");
+                    bytes
+                } => assert_eq!(received, authentication),
+            }
+        })
+        .await
+        .expect("relay authentication completes promptly");
     }
 
     #[test]
