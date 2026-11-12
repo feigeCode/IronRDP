@@ -774,7 +774,7 @@ fn active_processor_surfaces_server_redirection() {
         SHARE_ID,
     );
 
-    let outputs = processor.process(&frame, &mut None, None).unwrap();
+    let outputs = processor.process(&frame, &mut None).unwrap();
 
     assert!(matches!(
         outputs.as_slice(),
@@ -818,7 +818,7 @@ fn active_processor_processes_the_pdu_after_an_informational_server_redirection(
         SHARE_ID,
     );
 
-    let outputs = processor.process(&frame, &mut None, None).unwrap();
+    let outputs = processor.process(&frame, &mut None).unwrap();
 
     assert!(matches!(outputs.as_slice(), [ProcessorOutput::DeactivateAll]));
 }
