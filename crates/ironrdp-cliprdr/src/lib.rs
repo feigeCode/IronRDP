@@ -1284,6 +1284,30 @@ impl<R: Role> Cliprdr<R> {
         messages
     }
 
+    /// Releases one outgoing clipboard lock after its download finishes.
+    ///
+    /// The Unlock Clipboard Data PDU tells the remote to release the retained File Stream data
+    /// ([MS-RDPECLIP 2.2.4.2][unlock-pdu]).
+    /// Releasing an unknown or already-released ID is a no-op and produces no PDU.
+    /// The lock's file-list snapshot is dropped with it, and other outgoing locks are left intact.
+    ///
+    /// [unlock-pdu]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpeclip/e587a20c-fb7c-47d1-8698-4bcb92c48a38
+    pub fn unlock_clipboard(&mut self, clip_data_id: u32) -> PduResult<CliprdrSvcMessages<R>> {
+        if self.outgoing_locks.remove(&clip_data_id).is_none() {
+            return Ok(Vec::new().into());
+        }
+
+        self.locked_remote_file_lists.remove(&clip_data_id);
+        if self.current_lock_id == Some(clip_data_id) {
+            self.current_lock_id = None;
+        }
+
+        debug!(clip_data_id, "Releasing outgoing lock at the backend's request");
+        let messages = vec![into_cliprdr_message(ClipboardPdu::UnlockData(LockDataId(clip_data_id)))];
+        self.backend.on_outgoing_locks_cleared(&[LockDataId(clip_data_id)]);
+        Ok(messages.into())
+    }
+
     /// Releases expired outgoing locks and fails stale outgoing file requests.
     ///
     /// This method performs two cleanup sweeps:
@@ -2250,6 +2274,10 @@ impl<R: Role> Cliprdr<R> {
 
     pub fn __test_current_lock_id(&self) -> Option<u32> {
         self.current_lock_id
+    }
+
+    pub fn __test_locked_remote_file_lists(&self) -> &HashMap<u32, PackedFileList> {
+        &self.locked_remote_file_lists
     }
 
     pub fn __test_sent_file_contents_requests(&self) -> &HashMap<u32, FileTransferState> {

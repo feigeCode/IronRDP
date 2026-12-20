@@ -369,6 +369,7 @@ fn decode_message(frame: &[u8]) -> anyhow::Result<ClipboardMessage> {
         ClipboardPdu::FileContentsResponse(response) => {
             Ok(ClipboardMessage::SendFileContentsResponse(response.into_owned()))
         }
+        ClipboardPdu::UnlockData(id) => Ok(ClipboardMessage::SendUnlockClipboard { clip_data_id: id.0 }),
         _ => bail!("unsupported clipboard helper message"),
     }
 }
@@ -559,6 +560,9 @@ pub(crate) async fn run_helper(stream: TcpStream) -> anyhow::Result<()> {
                                 encode_pdu(ClipboardPdu::FormatDataResponse(FormatDataResponse::new_error()))?
                             }
                         }
+                    }
+                    ClipboardMessage::SendUnlockClipboard { clip_data_id } => {
+                        encode_pdu(ClipboardPdu::UnlockData(LockDataId(clip_data_id)))?
                     }
                     ClipboardMessage::Error(error) => {
                         bail!("native clipboard backend failed: {error}");

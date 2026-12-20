@@ -257,6 +257,7 @@ impl Loopback {
             ClipboardMessage::SendInitiatePaste(format) => self.client.initiate_paste(format),
             ClipboardMessage::SendFileContentsRequest(request) => self.client.request_file_contents(request),
             ClipboardMessage::SendFileContentsResponse(response) => self.client.submit_file_contents(response),
+            ClipboardMessage::SendUnlockClipboard { clip_data_id } => self.client.unlock_clipboard(clip_data_id),
             ClipboardMessage::Error(error) => {
                 self.error(format!("clipboard backend error: {error}"));
                 return;

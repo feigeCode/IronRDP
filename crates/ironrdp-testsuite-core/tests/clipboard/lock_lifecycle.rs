@@ -669,6 +669,94 @@ fn on_outgoing_locks_expired_callback_invoked() {
     assert!(cleared_ids.lock().unwrap().is_empty());
 }
 
+// -- Backend-driven release after a download -------------------------
+
+/// An Active lock whose download is complete is unlocked immediately instead of remaining held
+/// until an unrelated clipboard change or timeout.
+// oracle: Navop issue #323 (a completed download must release its Active lock without a timeout)
+#[test]
+fn unlock_clipboard_releases_an_active_lock_immediately() {
+    let cleared_ids = Arc::new(Mutex::new(Vec::new()));
+    let backend = CallbackTrackingBackend::new(Arc::clone(&cleared_ids));
+    let mut cliprdr = into_ready_locking_client(CliprdrClient::new(Box::new(backend)));
+    set_remote_file_list(&mut cliprdr, vec![FileDescriptor::new("a.txt")]);
+    let clip_data_id = cliprdr.__test_current_lock_id().unwrap();
+    assert!(cliprdr.__test_locked_remote_file_lists().contains_key(&clip_data_id));
+
+    let messages: Vec<SvcMessage> = cliprdr.unlock_clipboard(clip_data_id).unwrap().into();
+
+    assert_eq!(unlocked_ids(&messages), vec![clip_data_id]);
+    assert!(!cliprdr.__test_outgoing_locks().contains_key(&clip_data_id));
+    assert!(!cliprdr.__test_locked_remote_file_lists().contains_key(&clip_data_id));
+    assert_eq!(cliprdr.__test_current_lock_id(), None);
+    assert_eq!(
+        cleared_ids.lock().unwrap().as_slice(),
+        &[vec![LockDataId(clip_data_id)]]
+    );
+
+    let repeated: Vec<SvcMessage> = cliprdr.unlock_clipboard(clip_data_id).unwrap().into();
+    assert!(repeated.is_empty());
+    let swept: Vec<SvcMessage> = cliprdr.drive_timeouts().unwrap().into();
+    assert!(swept.is_empty());
+    assert_eq!(cleared_ids.lock().unwrap().len(), 1);
+}
+
+#[test]
+fn unlock_clipboard_ignores_an_unknown_lock() {
+    let cleared_ids = Arc::new(Mutex::new(Vec::new()));
+    let backend = CallbackTrackingBackend::new(Arc::clone(&cleared_ids));
+    let mut cliprdr = into_ready_locking_client(CliprdrClient::new(Box::new(backend)));
+    set_remote_file_list(&mut cliprdr, vec![FileDescriptor::new("a.txt")]);
+    let clip_data_id = cliprdr.__test_current_lock_id().unwrap();
+
+    let messages: Vec<SvcMessage> = cliprdr.unlock_clipboard(clip_data_id + 1).unwrap().into();
+
+    assert!(messages.is_empty());
+    assert!(cliprdr.__test_outgoing_locks().contains_key(&clip_data_id));
+    assert!(cliprdr.__test_locked_remote_file_lists().contains_key(&clip_data_id));
+    assert_eq!(cliprdr.__test_current_lock_id(), Some(clip_data_id));
+    assert!(cleared_ids.lock().unwrap().is_empty());
+}
+
+#[test]
+fn unlock_clipboard_leaves_other_locks_in_place() {
+    let cleared_ids = Arc::new(Mutex::new(Vec::new()));
+    let backend = CallbackTrackingBackend::new(Arc::clone(&cleared_ids));
+    let mut cliprdr = into_ready_locking_client(CliprdrClient::new(Box::new(backend)));
+    set_remote_file_list(&mut cliprdr, vec![FileDescriptor::new("first.txt")]);
+    let first = cliprdr.__test_current_lock_id().unwrap();
+    set_remote_file_list(&mut cliprdr, vec![FileDescriptor::new("second.txt")]);
+    let second = cliprdr.__test_current_lock_id().unwrap();
+
+    let messages: Vec<SvcMessage> = cliprdr.unlock_clipboard(second).unwrap().into();
+
+    assert_eq!(unlocked_ids(&messages), vec![second]);
+    assert!(cliprdr.__test_outgoing_locks().contains_key(&first));
+    assert!(cliprdr.__test_locked_remote_file_lists().contains_key(&first));
+    assert!(!cliprdr.__test_outgoing_locks().contains_key(&second));
+    assert_eq!(cliprdr.__test_current_lock_id(), None);
+    assert_eq!(cleared_ids.lock().unwrap().as_slice(), &[vec![LockDataId(second)]]);
+}
+
+#[test]
+fn unlock_clipboard_preserves_the_current_lock_when_releasing_an_older_one() {
+    let cleared_ids = Arc::new(Mutex::new(Vec::new()));
+    let backend = CallbackTrackingBackend::new(Arc::clone(&cleared_ids));
+    let mut cliprdr = into_ready_locking_client(CliprdrClient::new(Box::new(backend)));
+    set_remote_file_list(&mut cliprdr, vec![FileDescriptor::new("first.txt")]);
+    let first = cliprdr.__test_current_lock_id().unwrap();
+    set_remote_file_list(&mut cliprdr, vec![FileDescriptor::new("second.txt")]);
+    let second = cliprdr.__test_current_lock_id().unwrap();
+
+    let messages: Vec<SvcMessage> = cliprdr.unlock_clipboard(first).unwrap().into();
+
+    assert_eq!(unlocked_ids(&messages), vec![first]);
+    assert!(!cliprdr.__test_outgoing_locks().contains_key(&first));
+    assert!(cliprdr.__test_outgoing_locks().contains_key(&second));
+    assert!(cliprdr.__test_locked_remote_file_lists().contains_key(&second));
+    assert_eq!(cliprdr.__test_current_lock_id(), Some(second));
+}
+
 // -- Taking clipboard ownership releases stale download locks --------
 
 /// When the local side initiates a file copy (an upload), it takes clipboard

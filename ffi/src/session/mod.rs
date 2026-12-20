@@ -327,6 +327,7 @@ pub mod ffi {
                 Message::SendInitiatePaste(format) => clipboard.initiate_paste(*format)?,
                 Message::SendFileContentsRequest(request) => clipboard.request_file_contents(request.clone())?,
                 Message::SendFileContentsResponse(response) => clipboard.submit_file_contents(response.clone())?,
+                Message::SendUnlockClipboard { clip_data_id } => clipboard.unlock_clipboard(*clip_data_id)?,
                 Message::Error(error) => {
                     let error: &dyn ironrdp::cliprdr::backend::ClipboardError = error.as_ref();
                     return Err(error.into());

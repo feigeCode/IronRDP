@@ -50,6 +50,13 @@ pub enum ClipboardMessage {
     /// later `FileContentsRequest`s from the remote can be serviced.
     SendInitiateFileCopy(Vec<FileDescriptor>),
 
+    /// Sent by clipboard backend when a download no longer needs the File Stream data retained by
+    /// one of its outgoing locks.
+    ///
+    /// Implementation should send an Unlock Clipboard Data PDU on `CLIPRDR` SVC and clear the
+    /// corresponding lock state. Releasing an unknown or already-released ID is a no-op.
+    SendUnlockClipboard { clip_data_id: u32 },
+
     /// Failure received from the OS clipboard event loop.
     ///
     /// Client implementation should log/display this error.
@@ -257,6 +264,9 @@ pub trait CliprdrBackend: AsAny + core::fmt::Debug + Send {
     /// [`crate::Cliprdr::drive_timeouts`], for a lock a download was still using, once that
     /// download has gone quiet. Such a kept lock is not reported to
     /// [`CliprdrBackend::on_outgoing_locks_expired`] first.
+    ///
+    /// A backend-driven [`crate::Cliprdr::unlock_clipboard`] also invokes this callback after
+    /// removing the requested lock.
     ///
     /// **Use case**: Backends can use this to clean up any associated lock state, cancel
     /// ongoing downloads, or update UI to reflect that the lock is no longer valid.

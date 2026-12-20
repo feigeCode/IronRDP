@@ -866,7 +866,7 @@ fn build_stream(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cpal::SupportedBufferSize;
+    use cpal::{SupportedBufferSize, SupportedStreamConfigRange};
 
     fn f32_range() -> SupportedStreamConfigRange {
         SupportedStreamConfigRange::new(2, 44100, 96000, SupportedBufferSize::Unknown, SampleFormat::F32)
@@ -880,7 +880,7 @@ mod tests {
     /// be skipped so RDPSND negotiation still has PCM candidates to offer.
     #[test]
     fn float_only_device_keeps_all_candidates() {
-        let candidates = candidate_output_formats();
+        let candidates = fallback_formats();
         let total_pcm = pcm_count(&candidates);
         assert!(total_pcm > 0);
 
@@ -898,16 +898,17 @@ mod tests {
         // I16 stereo 44100..48000 keeps only 44100/48000 stereo candidates;
         // 22050/16000/8000 fall outside the rate range.
         let narrow = SupportedStreamConfigRange::new(2, 44100, 48000, SupportedBufferSize::Unknown, SampleFormat::I16);
-        let out = select_formats_for_device(candidate_output_formats(), Some(&[narrow]));
+        let out = select_formats_for_device(fallback_formats(), Some(&[narrow]));
         let pcm: Vec<_> = out.iter().filter(|f| f.format == WaveFormat::PCM).collect();
-        // stereo 48000 + stereo 44100 + mono 44100; 22050/16000/8000 dropped by rate range
-        assert_eq!(pcm.len(), 3);
+        // Stereo 48000 and stereo 44100 survive; other channel layouts and rates are dropped.
+        assert_eq!(pcm.len(), 2);
+        assert!(pcm.iter().all(|f| f.n_channels == 2));
         assert!(pcm.iter().all(|f| (44000..49000).contains(&f.n_samples_per_sec)));
     }
 
     #[test]
     fn empty_enumeration_keeps_all_candidates() {
-        let candidates = candidate_output_formats();
+        let candidates = fallback_formats();
         let total_pcm = pcm_count(&candidates);
         let out = select_formats_for_device(candidates, Some(&[]));
         assert_eq!(pcm_count(&out), total_pcm);

@@ -4942,6 +4942,7 @@ impl RdpServer {
             ClipboardMessage::SendInitiatePaste(format) => cliprdr.initiate_paste(format),
             ClipboardMessage::SendFileContentsRequest(request) => cliprdr.request_file_contents(request),
             ClipboardMessage::SendFileContentsResponse(response) => cliprdr.submit_file_contents(response),
+            ClipboardMessage::SendUnlockClipboard { clip_data_id } => cliprdr.unlock_clipboard(clip_data_id),
             ClipboardMessage::Error(error) => {
                 error!(?error, "Handling clipboard event");
                 complete_now(completion);

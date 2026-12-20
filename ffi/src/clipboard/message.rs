@@ -28,6 +28,9 @@ pub mod ffi {
                 ironrdp::cliprdr::backend::ClipboardMessage::SendFileContentsResponse(_) => {
                     ClipboardMessageType::SendFileContentsResponse
                 }
+                ironrdp::cliprdr::backend::ClipboardMessage::SendUnlockClipboard { .. } => {
+                    ClipboardMessageType::SendUnlockClipboard
+                }
                 ironrdp::cliprdr::backend::ClipboardMessage::Error(_) => ClipboardMessageType::Error,
             }
         }
@@ -102,6 +105,7 @@ pub mod ffi {
         SendInitiatePaste,
         SendFileContentsRequest,
         SendFileContentsResponse,
+        SendUnlockClipboard,
         Error,
     }
 

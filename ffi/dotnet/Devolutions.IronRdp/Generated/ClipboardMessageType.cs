@@ -8,5 +8,6 @@ public enum ClipboardMessageType : int
     SendInitiatePaste = 3,
     SendFileContentsRequest = 4,
     SendFileContentsResponse = 5,
-    Error = 6,
+    SendUnlockClipboard = 6,
+    Error = 7,
 }

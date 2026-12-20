@@ -1518,6 +1518,10 @@ impl iron_remote_desktop::Session for Session {
                                         cliprdr.submit_file_contents(response)
                                             .context("cliprdr submit file contents")?
                                     ),
+                                    ClipboardMessage::SendUnlockClipboard { clip_data_id } => Some(
+                                        cliprdr.unlock_clipboard(clip_data_id)
+                                            .context("cliprdr unlock clipboard")?
+                                    ),
                                     ClipboardMessage::Error(e) => {
                                         error!(error = %e, "Clipboard backend error");
                                         None

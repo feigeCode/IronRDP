@@ -790,6 +790,8 @@ pub enum RdpInputEvent {
     DismissHoveringTouchContact {
         contact_id: u8,
     },
+    /// Requests a complete framebuffer update when desktop-update delivery is enabled.
+    RequestFullFrame,
     Close,
     #[cfg(feature = "clipboard")]
     Clipboard(ClipboardMessage),
@@ -4118,16 +4120,19 @@ async fn connect_direct(
         .map_err(|e| ironrdp_connector::custom_err!("get socket local address", e))?;
     let framed = ironrdp_tokio::TokioFramed::new(stream);
     #[cfg(feature = "udp")]
-    let enable_udp = config.udp_transport_enabled && !config.connector.enable_standard_rdp_security && {
-        #[cfg(feature = "vmconnect")]
-        {
-            config.vm_id().is_none()
-        }
-        #[cfg(not(feature = "vmconnect"))]
-        {
-            true
-        }
-    };
+    let enable_udp = config.direct_tcp_proxy.is_none()
+        && config.udp_transport_enabled
+        && !config.connector.enable_standard_rdp_security
+        && {
+            #[cfg(feature = "vmconnect")]
+            {
+                config.vm_id().is_none()
+            }
+            #[cfg(not(feature = "vmconnect"))]
+            {
+                true
+            }
+        };
     #[cfg(not(feature = "udp"))]
     let enable_udp = false;
     #[cfg(feature = "udp")]
@@ -4179,6 +4184,21 @@ async fn connect_direct(
 ///
 /// After a server redirection, the target's hosts are tried in order of preference.
 async fn tcp_connect_destination(config: &Config) -> ConnectorResult<TcpStream> {
+    if let Some(proxy) = &config.direct_tcp_proxy {
+        use tokio::io::AsyncWriteExt as _;
+
+        // The relay owns routing while the server destination supplies TLS/CredSSP identity.
+        // Relay failure must not fall back to a direct connection.
+        let mut stream = connect_tcp(&proxy.address.to_string(), config.tcp_connect_attempt_timeout)
+            .await
+            .map_err(|e| ironrdp_connector::custom_err!("TCP connect", e))?;
+        stream
+            .write_all(&proxy.authentication)
+            .await
+            .map_err(|e| ironrdp_connector::custom_err!("TCP proxy authentication", e))?;
+        return Ok(stream);
+    }
+
     #[cfg(feature = "remote-assistance")]
     if let (None, Some(assistance)) = (&config.redirection, &config.remote_assistance) {
         return connect_remote_assistance(assistance.addresses(), config.tcp_connect_attempt_timeout).await;
@@ -5913,6 +5933,22 @@ fn pack_desktop_update(
         .ok_or_else(|| ironrdp_session::general_err!("packed desktop update is inconsistent"))
 }
 
+fn pack_full_desktop_update(image: &DecodedImage) -> SessionResult<DesktopUpdate> {
+    let width = NonZeroU16::new(image.width()).ok_or_else(|| ironrdp_session::general_err!("width is zero"))?;
+    let height = NonZeroU16::new(image.height()).ok_or_else(|| ironrdp_session::general_err!("height is zero"))?;
+    pack_desktop_update(
+        image,
+        width,
+        height,
+        InclusiveRectangle {
+            left: 0,
+            top: 0,
+            right: width.get() - 1,
+            bottom: height.get() - 1,
+        },
+    )
+}
+
 /// The drawing orders the session renders, from the color depth the connector negotiated for them.
 fn drawing_orders_config(color_depth: Option<u32>) -> Option<ironrdp_session::DrawingOrdersConfig> {
     color_depth.map(|color_depth| ironrdp_session::DrawingOrdersConfig { color_depth })
@@ -6574,6 +6610,23 @@ async fn active_session(
                             }
                             None => ActiveSessionIteration::outputs(Vec::new()),
                         }
+                    }
+                    RdpInputEvent::RequestFullFrame => {
+                        if desktop_update_enabled {
+                            let update = pack_full_desktop_update(&image)?;
+                            if !send_active_output_event(
+                                output_event_sender,
+                                RdpOutputEvent::DesktopUpdate(update),
+                                close_receiver,
+                            )
+                            .await?
+                            {
+                                return Ok(RdpControlFlow::TerminatedGracefully(
+                                    GracefulDisconnectReason::UserInitiated,
+                                ));
+                            }
+                        }
+                        ActiveSessionIteration::outputs(Vec::new())
                     }
                     RdpInputEvent::Close => {
                         let outputs = if !graceful_shutdown_sent {
@@ -8030,6 +8083,7 @@ fn process_clipboard_message(
                     | ClipboardMessage::SendFormatData(_)
                     | ClipboardMessage::SendInitiatePaste(_)
                     | ClipboardMessage::SendFileContentsResponse(_)
+                    | ClipboardMessage::SendUnlockClipboard { .. }
             );
             if needs_ready && !cliprdr_client.is_ready() {
                 warn!("Dropping a clipboard message sent before the channel is ready");
@@ -8043,6 +8097,7 @@ fn process_clipboard_message(
                 ClipboardMessage::SendInitiatePaste(format) => cliprdr_client.initiate_paste(format),
                 ClipboardMessage::SendFileContentsRequest(request) => cliprdr_client.request_file_contents(request),
                 ClipboardMessage::SendFileContentsResponse(response) => cliprdr_client.submit_file_contents(response),
+                ClipboardMessage::SendUnlockClipboard { clip_data_id } => cliprdr_client.unlock_clipboard(clip_data_id),
                 ClipboardMessage::Error(error) => {
                     error!(%error, "Clipboard backend error");
                     return Ok(None);
