@@ -12,8 +12,10 @@ use ironrdp_core::{
 };
 use ironrdp_pdu::utils::{CharacterSet, decode_string, encoded_str_len, from_utf16_bytes, write_string_to_cursor};
 use ironrdp_pdu::{PduError, read_padding, write_padding};
+use ironrdp_str::unframed::UnframedString;
 use tracing::error;
 
+use super::epc::PrinterAnnounce;
 use super::esc::rpce;
 use super::{PacketId, SharedHeader};
 
@@ -293,6 +295,25 @@ impl CoreCapability {
             .any(|capability| capability.header.cap_type == CapabilityType::Printer)
     }
 
+    /// Whether the capability set includes [`PORT_CAPS_SET`] (MS-RDPEFS 2.2.2.7.3).
+    ///
+    /// [`PORT_CAPS_SET`]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpefs/34d9de58-b2b5-40b6-b970-f82d4603bdb5
+    pub fn supports_port(&self) -> bool {
+        self.capabilities
+            .iter()
+            .any(|capability| capability.header.cap_type == CapabilityType::Port)
+    }
+
+    /// Returns whether the general capability set supports [3.3.5.1.5] Sending a Server User Logged On Message.
+    ///
+    /// [3.3.5.1.5]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpefs/2ecd5c18-8c8c-4f5d-97ef-794ce19e91ba
+    pub fn supports_user_logged_on(&self) -> bool {
+        self.capabilities.iter().any(|capability| {
+            matches!(&capability.capability_data, CapabilityData::General(general)
+                if general.extended_pdu.contains(ExtendedPdu::RDPDR_USER_LOGGEDON_PDU))
+        })
+    }
+
     pub fn encode(&self, dst: &mut WriteCursor<'_>) -> EncodeResult<()> {
         ensure_size!(ctx: self.name(), in: dst, size: self.size());
         dst.write_u16(cast_length!(
@@ -421,8 +442,31 @@ impl Capabilities {
         }
     }
 
+    /// Adds the printer capability set unless it is already present.
     pub fn add_printer(&mut self) {
-        self.push(CapabilityMessage::new_printer());
+        if !self
+            .0
+            .iter()
+            .any(|capability| capability.header.cap_type == CapabilityType::Printer)
+        {
+            self.push(CapabilityMessage::new_printer());
+        }
+    }
+
+    /// Adds the serial and parallel port capability once.
+    ///
+    /// Unlike [`Self::add_smartcard`], this leaves SpecialTypeDeviceCap unchanged although
+    /// serial ports are announced before logon. MS-RDPEFS 2.2.2.7.1 names serial ports as
+    /// special devices, but mstsc does not count them there either, and Windows servers accept
+    /// pre-logon serial announces regardless.
+    pub fn add_port(&mut self) {
+        if !self
+            .0
+            .iter()
+            .any(|capability| capability.header.cap_type == CapabilityType::Port)
+        {
+            self.push(CapabilityMessage::new_port());
+        }
     }
 
     fn add_general(&mut self, special_type_device_cap: u32) {
@@ -523,6 +567,16 @@ impl CapabilityMessage {
         }
     }
 
+    /// Creates a new [`PORT_CAPS_SET`] (MS-RDPEFS 2.2.2.7.3).
+    ///
+    /// [`PORT_CAPS_SET`]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpefs/34d9de58-b2b5-40b6-b970-f82d4603bdb5
+    pub fn new_port() -> Self {
+        Self {
+            header: CapabilityHeader::new_port(),
+            capability_data: CapabilityData::Port,
+        }
+    }
+
     fn encode(&self, dst: &mut WriteCursor<'_>) -> EncodeResult<()> {
         ensure_size!(in: dst, size: self.size());
         self.header.encode(dst)?;
@@ -597,6 +651,14 @@ impl CapabilityHeader {
         }
     }
 
+    fn new_port() -> Self {
+        Self {
+            cap_type: CapabilityType::Port,
+            length: u16::try_from(Self::SIZE).expect("value fits into u16"),
+            version: PORT_CAPABILITY_VERSION_01,
+        }
+    }
+
     fn decode(src: &mut ReadCursor<'_>) -> DecodeResult<Self> {
         ensure_size!(in: src, size: Self::SIZE);
         let cap_type: CapabilityType = src.read_u16().try_into()?;
@@ -664,19 +726,26 @@ pub const DRIVE_CAPABILITY_VERSION_02: u32 = 0x0000_0002;
 /// Windows hosts accept v1 and v2 here; v1 is the lowest-common-denominator
 /// and has no additional body, which is the usual choice for virtual printers.
 pub const PRINTER_CAPABILITY_VERSION_01: u32 = 0x0000_0001;
-
-/// [MS-RDPEPC 2.2.2.3] RDPDR_PRINTER_ANNOUNCE flag: ASCII encoding for names.
+/// PORT_CAPABILITY_VERSION_01
 ///
-/// [2.2.2.3]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpepc/2057a02f-57d5-47db-9a32-e337ac3f50e9
+/// The port capability set has no body beyond its header.
+pub const PORT_CAPABILITY_VERSION_01: u32 = 0x0000_0001;
+
+/// [MS-RDPEPC 2.2.2.1] RDPDR_PRINTER_ANNOUNCE flag: ASCII encoding for the DriverName.
+///
+/// [MS-RDPEPC 2.2.2.1]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpepc/993fd26f-b31b-4524-90ec-3efb59445f2a
 pub const RDPDR_PRINTER_ANNOUNCE_FLAG_ASCII: u32 = 0x0000_0001;
-/// [MS-RDPEPC 2.2.2.3] RDPDR_PRINTER_ANNOUNCE flag: this printer is the default.
+/// [MS-RDPEPC 2.2.2.1] RDPDR_PRINTER_ANNOUNCE flag: this printer is the default.
 pub const RDPDR_PRINTER_ANNOUNCE_FLAG_DEFAULTPRINTER: u32 = 0x0000_0002;
-/// [MS-RDPEPC 2.2.2.3] RDPDR_PRINTER_ANNOUNCE flag: the printer is a network printer.
+/// [MS-RDPEPC 2.2.2.1] RDPDR_PRINTER_ANNOUNCE flag: the printer is a network printer.
 pub const RDPDR_PRINTER_ANNOUNCE_FLAG_NETWORKPRINTER: u32 = 0x0000_0004;
-/// [MS-RDPEPC 2.2.2.3] RDPDR_PRINTER_ANNOUNCE flag: the printer is a Terminal Services printer.
+/// [MS-RDPEPC 2.2.2.1] RDPDR_PRINTER_ANNOUNCE flag: the printer is a Terminal Services printer.
 pub const RDPDR_PRINTER_ANNOUNCE_FLAG_TSPRINTER: u32 = 0x0000_0008;
-/// [MS-RDPEPC 2.2.2.3] RDPDR_PRINTER_ANNOUNCE flag: the server should expect XPS output.
+/// [MS-RDPEPC 2.2.2.1] RDPDR_PRINTER_ANNOUNCE flag: the server should expect XPS output.
 pub const RDPDR_PRINTER_ANNOUNCE_FLAG_XPSFORMAT: u32 = 0x0000_0010;
+
+/// Highest `PRN<n>` port number that fits the 7-character preferred DOS name.
+const MAX_PRINTER_PORT_NUMBER: u32 = 9999;
 
 /// Default server-side printer driver announced for PostScript virtual printers.
 ///
@@ -1082,6 +1151,9 @@ impl Devices {
         self.push(DeviceAnnounceHeader::new_smartcard(device_id));
     }
 
+    /// Announces a file system device the server shares under `name`, as `\\tsclient\<name>` on Windows.
+    ///
+    /// The name goes as 8-bit characters, null-terminated, as [`DeviceAnnounceHeader::device_data`] describes.
     pub fn add_drive(&mut self, device_id: u32, name: String) {
         self.push(DeviceAnnounceHeader::new_drive(device_id, name));
     }
@@ -1095,29 +1167,108 @@ impl Devices {
     /// See [`DeviceAnnounceHeader::new_printer`] for the rationale.
     /// Callers needing a different driver should use
     /// [`DeviceAnnounceHeader::new_printer_with_driver`].
-    pub fn add_printer(&mut self, device_id: u32, print_name: String) {
-        self.add_printer_with_driver(device_id, print_name, DEFAULT_PRINTER_DRIVER_NAME.to_owned());
+    ///
+    /// Returns `false`, without adding the printer, when no `PRN<n>` port name is left; see
+    /// [`Self::add_printer_announce`].
+    pub fn add_printer(&mut self, device_id: u32, print_name: String) -> bool {
+        self.add_printer_with_driver(device_id, print_name, DEFAULT_PRINTER_DRIVER_NAME.to_owned())
     }
 
     /// Announce a virtual printer device with an explicit server-side driver.
-    pub fn add_printer_with_driver(&mut self, device_id: u32, print_name: String, driver_name: String) {
-        self.add_printer_with_driver_and_network(device_id, print_name, driver_name, true);
+    ///
+    /// Returns `false`, without adding the printer, when no `PRN<n>` port name is left.
+    pub fn add_printer_with_driver(&mut self, device_id: u32, print_name: String, driver_name: String) -> bool {
+        self.add_printer_with_driver_and_network(device_id, print_name, driver_name, true)
     }
 
     /// Announce a printer with an explicit driver and network-queue classification.
+    ///
+    /// Returns `false`, without adding the printer, when no `PRN<n>` port name is left.
     pub fn add_printer_with_driver_and_network(
         &mut self,
         device_id: u32,
         print_name: String,
         driver_name: String,
         network: bool,
-    ) {
-        self.push(DeviceAnnounceHeader::new_printer_with_driver_and_network(
+    ) -> bool {
+        let flags = RDPDR_PRINTER_ANNOUNCE_FLAG_DEFAULTPRINTER
+            | if network {
+                RDPDR_PRINTER_ANNOUNCE_FLAG_NETWORKPRINTER
+            } else {
+                0
+            };
+        self.add_printer_announce(device_id, flags, &driver_name, &print_name, &[])
+    }
+
+    /// Announce a printer with explicit flags and cached configuration.
+    ///
+    /// The printer gets the lowest `PRN<n>` port number not used by another configured printer.
+    /// Returns `false`, without adding the printer, when `PRN1` to `PRN9999` are all taken.
+    #[must_use]
+    pub fn add_printer_announce(
+        &mut self,
+        device_id: u32,
+        flags: u32,
+        driver_name: &str,
+        print_name: &str,
+        cached_config_data: &[u8],
+    ) -> bool {
+        let Some(port_number) = self.next_printer_port_number() else {
+            return false;
+        };
+        self.push(DeviceAnnounceHeader::new_printer_announce(
             device_id,
-            print_name,
+            port_number,
+            flags,
             driver_name,
-            network,
+            print_name,
+            cached_config_data,
         ));
+        true
+    }
+
+    /// Replaces the announce of an already configured device, keeping its position.
+    ///
+    /// Returns `false` when no device uses the same device ID.
+    pub fn replace_device(&mut self, device: DeviceAnnounceHeader) -> bool {
+        match self
+            .0
+            .iter_mut()
+            .find(|existing| existing.device_id == device.device_id)
+        {
+            Some(existing) => {
+                *existing = device;
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Returns the announce of a configured device.
+    pub fn device(&self, device_id: u32) -> Option<&DeviceAnnounceHeader> {
+        self.0.iter().find(|device| device.device_id == device_id)
+    }
+
+    fn next_printer_port_number(&self) -> Option<u32> {
+        // One pass over the devices; index 0 stands for the unused `PRN0`.
+        let mut used = vec![false; usize::try_from(MAX_PRINTER_PORT_NUMBER).ok()? + 1];
+        for port_number in self.0.iter().filter_map(DeviceAnnounceHeader::printer_port_number) {
+            if let Some(slot) = usize::try_from(port_number).ok().and_then(|index| used.get_mut(index)) {
+                *slot = true;
+            }
+        }
+        used.iter()
+            .skip(1)
+            .position(|used| !used)
+            .and_then(|index| u32::try_from(index + 1).ok())
+    }
+
+    /// Announces a serial or parallel port under its client-side DOS name, such as `COM1` or `LPT1`.
+    ///
+    /// `device_type` MUST be [`DeviceType::Serial`] or [`DeviceType::Parallel`].
+    pub fn add_port(&mut self, device_id: u32, device_type: DeviceType, dos_name: String) {
+        debug_assert!(matches!(device_type, DeviceType::Serial | DeviceType::Parallel));
+        self.push(DeviceAnnounceHeader::new_port(device_id, device_type, dos_name));
     }
 
     pub fn remove_device(&mut self, device_id: u32) -> Option<u32> {
@@ -1188,15 +1339,45 @@ impl DeviceAnnounceHeader {
         }
     }
 
+    /// Returns the name a drive announce carries in DeviceData for a drive named `name`.
+    ///
+    /// [MS-RDPEFS] 2.2.1.3, "Device Announce Header (DEVICE_ANNOUNCE)", lists `<`, `>`, `"`, `/`, `\`
+    /// and `|` as invalid in PreferredDosName, and a colon anywhere but at the end.
+    /// It sets no such rule for DeviceData, but Windows refuses a drive whose DeviceData name holds one of them.
+    /// Like FreeRDP, this function replaces each of them with `_`, and NUL too, since it would end the name early.
+    /// Every other character is kept.
+    /// The announce writes the result as its UTF-8 bytes followed by a NUL terminator.
+    ///
+    /// INVARIANT: the result holds none of `<`, `>`, `"`, `/`, `\`, `|` and NUL,
+    /// and a colon only as its last character.
+    ///
+    /// [MS-RDPEFS]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpefs/32e34332-774b-4ead-8c9d-5d64720d6bf9
+    pub fn announced_drive_name(name: &str) -> String {
+        name.char_indices()
+            .map(|(i, c)| match c {
+                '<' | '>' | '"' | '/' | '\\' | '|' | '\0' => '_',
+                // `i` is a byte offset and a colon is one byte,
+                // so the colon ends `name` exactly when `i + 1` is its length.
+                ':' if i + 1 != name.len() => '_',
+                _ => c,
+            })
+            .collect()
+    }
+
     fn new_drive(device_id: u32, name: String) -> Self {
+        // MS-RDPEFS 2.2.3.1 asks for the name in DeviceData as a Unicode string with DRIVE_CAPABILITY_VERSION_02,
+        // which this client advertises, but Windows 11 and Windows Server 2022 and 2025 read the field as 8-bit
+        // characters: a UTF-16 name shows as its first letter. FreeRDP's client writes the name as 8-bit characters too:
+        // the bytes of its UTF-8 name, which Windows Server 2025 shows with the characters outside ASCII intact.
+        let mut device_data = Self::announced_drive_name(&name).into_bytes();
+        device_data.push(0 /* NUL terminator */);
+
         Self {
             device_type: DeviceType::Filesystem,
             device_id,
-            // With DRIVE_CAPABILITY_VERSION_02, DeviceData contains the complete
-            // null-terminated Unicode name. The field remains mandatory even
-            // though the server ignores it when DeviceDataLength is nonzero.
+            // PreferredDosName remains mandatory even though the server ignores it when DeviceDataLength is nonzero.
             preferred_dos_name: PreferredDosName::for_drive(&name),
-            device_data: utf16le_with_nul(&name),
+            device_data,
         }
     }
 
@@ -1252,28 +1433,7 @@ impl DeviceAnnounceHeader {
         driver_name: String,
         network: bool,
     ) -> Self {
-        // [MS-RDPEPC 2.2.2.3] RDPDR_PRINTER_ANNOUNCE device_data layout:
-        //   Flags            u32 LE
-        //   CodePage         u32 LE   (reserved; MUST be ignored)
-        //   PnPNameLen       u32 LE   (bytes, includes trailing UTF-16 NUL)
-        //   DriverNameLen    u32 LE   (bytes, includes trailing UTF-16 NUL)
-        //   PrintNameLen     u32 LE   (bytes, includes trailing UTF-16 NUL)
-        //   CachedFieldsLen  u32 LE
-        //   PnPName          UTF-16LE, NUL-terminated
-        //   DriverName       UTF-16LE, NUL-terminated
-        //   PrintName        UTF-16LE, NUL-terminated
-        //   CachedFields     opaque bytes
-        //
-        // FreeRDP leaves PnPName empty for this PostScript path and lets the
-        // server resolve the queue from DriverName + PrintName. Matching that
-        // behavior avoids exercising server-side PnP-name edge cases.
-        //
-        // [2.2.2.3]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpepc/2057a02f-57d5-47db-9a32-e337ac3f50e9
-
-        let driver_name_bytes = utf16le_with_nul(&driver_name);
-        let print_name_bytes = utf16le_with_nul(&print_name);
-
-        // [MS-RDPEPC 2.2.2.3] Flags. Mark the single configured queue as the
+        // [MS-RDPEPC 2.2.2.1] Flags. Mark the single configured queue as the
         // session default and preserve its network classification. We intentionally leave the others off:
         //  - XPSFORMAT (0x10): advertises *client* XPS-consumption support;
         //    our driver is PostScript so this is irrelevant and could nudge
@@ -1287,9 +1447,57 @@ impl DeviceAnnounceHeader {
             } else {
                 0
             };
+
+        Self::new_printer_announce(device_id, 1, flags, &driver_name, &print_name, &[])
+    }
+
+    /// Construct a printer announce with explicit flags, port number, and cached configuration.
+    ///
+    /// `port_number` selects the `PRN<n>` preferred DOS name; [MS-RDPEPC 2.2.2.1] requires `PRN`
+    /// followed by digits, so each announced printer needs its own number. `flags` is the
+    /// `RDPDR_PRINTER_ANNOUNCE_FLAG_*` combination, and `cached_config_data` is the opaque
+    /// `CachedPrinterConfigData` the server previously sent for this printer.
+    ///
+    /// `DriverName` is always encoded as Unicode, so [`RDPDR_PRINTER_ANNOUNCE_FLAG_ASCII`] is
+    /// cleared from `flags`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `port_number` is 0 or above 9999, or if a name or the cached data exceeds
+    /// `u32::MAX` encoded bytes.
+    pub fn new_printer_announce(
+        device_id: u32,
+        port_number: u32,
+        flags: u32,
+        driver_name: &str,
+        print_name: &str,
+        cached_config_data: &[u8],
+    ) -> Self {
+        // [MS-RDPEPC 2.2.2.1] RDPDR_PRINTER_ANNOUNCE device_data layout:
+        //   Flags            u32 LE
+        //   CodePage         u32 LE   (reserved; MUST be ignored)
+        //   PnPNameLen       u32 LE   (bytes, includes trailing UTF-16 NUL)
+        //   DriverNameLen    u32 LE   (bytes, includes trailing UTF-16 NUL)
+        //   PrintNameLen     u32 LE   (bytes, includes trailing UTF-16 NUL)
+        //   CachedFieldsLen  u32 LE
+        //   PnPName          UTF-16LE, NUL-terminated
+        //   DriverName       UTF-16LE, NUL-terminated
+        //   PrintName        UTF-16LE, NUL-terminated
+        //   CachedFields     opaque bytes
+        //
+        // FreeRDP leaves PnPName empty and lets the server resolve the queue from
+        // DriverName + PrintName. Matching that behavior avoids exercising server-side
+        // PnP-name edge cases.
+        assert!(
+            (1..=MAX_PRINTER_PORT_NUMBER).contains(&port_number),
+            "printer port number must fit the PRN<n> DOS name"
+        );
+
+        let flags = flags & !RDPDR_PRINTER_ANNOUNCE_FLAG_ASCII;
+        let driver_name_bytes = utf16le_with_nul(driver_name);
+        let print_name_bytes = utf16le_with_nul(print_name);
         let code_page: u32 = 0;
         let pnp_name_len: u32 = 0;
-        let cached_fields_len: u32 = 0;
 
         let mut device_data = Vec::with_capacity(
             4 /* Flags */
@@ -1299,7 +1507,8 @@ impl DeviceAnnounceHeader {
                 + 4 /* PrintNameLen */
                 + 4 /* CachedFieldsLen */
                 + driver_name_bytes.len()
-                + print_name_bytes.len(),
+                + print_name_bytes.len()
+                + cached_config_data.len(),
         );
         device_data.extend_from_slice(&flags.to_le_bytes());
         device_data.extend_from_slice(&code_page.to_le_bytes());
@@ -1314,9 +1523,14 @@ impl DeviceAnnounceHeader {
                 .expect("PrintName length fits in u32")
                 .to_le_bytes(),
         );
-        device_data.extend_from_slice(&cached_fields_len.to_le_bytes());
+        device_data.extend_from_slice(
+            &u32::try_from(cached_config_data.len())
+                .expect("CachedFields length fits in u32")
+                .to_le_bytes(),
+        );
         device_data.extend_from_slice(&driver_name_bytes);
         device_data.extend_from_slice(&print_name_bytes);
+        device_data.extend_from_slice(cached_config_data);
 
         Self {
             device_type: DeviceType::Print,
@@ -1324,14 +1538,38 @@ impl DeviceAnnounceHeader {
             // Per spec: when DeviceDataLength is non-zero PreferredDosName
             // is ignored, but it still needs a value that wouldn't trip
             // the character validator (forbidden: < > " / \ |; colon only
-            // at end). "PRN1" is the conventional choice for the first
-            // redirected printer.
-            preferred_dos_name: PreferredDosName("PRN1".to_owned()),
+            // at end). [MS-RDPEPC 2.2.2.1] requires "PRN" followed by digits.
+            preferred_dos_name: PreferredDosName(format!("PRN{port_number}")),
             device_data,
         }
     }
 
-    pub(crate) fn device_type(&self) -> DeviceType {
+    /// Construct a port announce as described by [MS-RDPESP 2.2.2.1].
+    ///
+    /// `dos_name` is the client-side port name, such as `COM1` or `LPT1`. Ports carry no
+    /// device data, so the name is only sent in the 7-character PreferredDosName field and
+    /// longer names are truncated.
+    ///
+    /// [MS-RDPESP 2.2.2.1]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpesp/
+    fn new_port(device_id: u32, device_type: DeviceType, dos_name: String) -> Self {
+        Self {
+            device_type,
+            device_id,
+            preferred_dos_name: PreferredDosName(dos_name),
+            device_data: Vec::new(),
+        }
+    }
+
+    /// Returns the `PRN<n>` port number of a printer announce.
+    pub(crate) fn printer_port_number(&self) -> Option<u32> {
+        if self.device_type != DeviceType::Print {
+            return None;
+        }
+        self.preferred_dos_name.0.strip_prefix("PRN")?.parse().ok()
+    }
+
+    /// Returns the announced device type.
+    pub fn device_type(&self) -> DeviceType {
         self.device_type
     }
 
@@ -1344,8 +1582,23 @@ impl DeviceAnnounceHeader {
         &self.preferred_dos_name.0
     }
 
-    /// Device-type-specific announce data (e.g. the null-terminated UTF-16LE drive
-    /// name for [`DeviceType::Filesystem`]); opaque to this crate.
+    /// Decodes the printer-specific announce data of a [`DeviceType::Print`] device.
+    ///
+    /// Returns `None` for any other device type, whose announce data this crate does not decode.
+    pub fn printer_announce(&self) -> Option<DecodeResult<PrinterAnnounce>> {
+        (self.device_type == DeviceType::Print).then(|| PrinterAnnounce::decode_device_data(&self.device_data))
+    }
+
+    /// Device-type-specific announce data, as the client sent it.
+    ///
+    /// For [`DeviceType::Print`], [`Self::printer_announce`] decodes it.
+    /// For [`DeviceType::Filesystem`], the full drive name, null-terminated, as 8-bit characters.
+    /// [2.2.3.1] Client Device List Announce (DR_DEVICELIST_ANNOUNCE) asks for a null-terminated Unicode string, but
+    /// Windows reads the field as 8-bit characters, so a UTF-16 name shows as its first letter.
+    /// Characters outside ASCII go as their UTF-8 bytes; a NUL, and the characters a device name may not contain,
+    /// become `_`.
+    ///
+    /// [2.2.3.1]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpefs/d8b2bc1c-0207-4c15-abe3-62eaa2afcaf1
     pub fn device_data(&self) -> &[u8] {
         &self.device_data
     }
@@ -1598,6 +1851,8 @@ impl NtStatus {
     pub const DELETE_PENDING: Self = Self(0xC000_0056);
     /// STATUS_MEDIA_WRITE_PROTECTED
     pub const MEDIA_WRITE_PROTECTED: Self = Self(0xC000_00A2);
+    /// STATUS_INSUFFICIENT_RESOURCES
+    pub const INSUFFICIENT_RESOURCES: Self = Self(0xC000_009A);
 }
 
 impl Debug for NtStatus {
@@ -1629,6 +1884,7 @@ impl Debug for NtStatus {
             NtStatus::CANCELLED => write!(f, "STATUS_CANCELLED"),
             NtStatus::DELETE_PENDING => write!(f, "STATUS_DELETE_PENDING"),
             NtStatus::MEDIA_WRITE_PROTECTED => write!(f, "STATUS_MEDIA_WRITE_PROTECTED"),
+            NtStatus::INSUFFICIENT_RESOURCES => write!(f, "STATUS_INSUFFICIENT_RESOURCES"),
             _ => write!(f, "NtStatus({:#010X})", self.0),
         }
     }
@@ -1677,25 +1933,50 @@ impl DeviceIoRequest {
     }
 
     pub fn decode(src: &mut ReadCursor<'_>) -> DecodeResult<Self> {
+        Self::decode_or_unknown(src)?.map_err(|_| invalid_field_err!("try_from", "MajorFunction", "unsupported value"))
+    }
+
+    /// Decodes a header like [`Self::decode`], but returns a well-formed header whose MajorFunction
+    /// this crate does not know as an [`UnknownMajorFunctionRequest`] instead of an error, so that
+    /// it can be completed with a failure status.
+    pub(crate) fn decode_or_unknown(
+        src: &mut ReadCursor<'_>,
+    ) -> DecodeResult<Result<Self, UnknownMajorFunctionRequest>> {
         ensure_size!(ctx: Self::NAME, in: src, size: Self::FIXED_PART_SIZE);
         let device_id = src.read_u32();
         let file_id = src.read_u32();
         let completion_id = src.read_u32();
-        let major_function = MajorFunction::try_from(src.read_u32())?;
+        let major_function = src.read_u32();
         let minor_function = MinorFunction::from(src.read_u32());
 
-        Ok(Self {
+        let Ok(major_function) = MajorFunction::try_from(major_function) else {
+            return Ok(Err(UnknownMajorFunctionRequest {
+                device_id,
+                completion_id,
+                major_function,
+            }));
+        };
+
+        Ok(Ok(Self {
             device_id,
             file_id,
             completion_id,
             major_function,
             minor_function,
-        })
+        }))
     }
 
     pub fn size(&self) -> usize {
         Self::FIXED_PART_SIZE
     }
+}
+
+/// A [`DeviceIoRequest`] header whose MajorFunction is not a [`MajorFunction`] this crate knows.
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+pub(crate) struct UnknownMajorFunctionRequest {
+    pub(crate) device_id: u32,
+    pub(crate) completion_id: u32,
+    pub(crate) major_function: u32,
 }
 
 /// See [`DeviceIoRequest`].
@@ -1951,6 +2232,21 @@ impl DeviceControlResponse {
         }
     }
 
+    /// Completes a device-control request with output bytes produced outside this crate,
+    /// such as the buffer a local driver returned. An empty buffer encodes as no output.
+    pub fn with_raw_output(device_io_request: DeviceIoRequest, io_status: NtStatus, output: Vec<u8>) -> Self {
+        let output_buffer: Option<Box<dyn rpce::Encode>> = if output.is_empty() {
+            None
+        } else {
+            Some(Box::new(RawOutputBuffer(output)))
+        };
+
+        Self {
+            device_io_reply: DeviceIoResponse::new(device_io_request, io_status),
+            output_buffer,
+        }
+    }
+
     pub fn name(&self) -> &'static str {
         Self::NAME
     }
@@ -2073,6 +2369,49 @@ impl DeviceIoResponse {
     }
 }
 
+/// Outcome of decoding a drive request whose information class field may name a class outside
+/// the values that request "MUST contain".
+enum ClassDecode<T> {
+    Supported(T),
+    /// The class is not supported. The rest of the request, including its declared buffer, has
+    /// been consumed.
+    Unsupported {
+        device_io_request: DeviceIoRequest,
+        /// The request's buffer length field (Length or PathLength).
+        length: u32,
+    },
+}
+
+impl<T> ClassDecode<T> {
+    /// Rejects an unsupported class as an invalid `field`, as the public decoders do.
+    fn supported_or_invalid(self, context: &'static str, field: &'static str) -> DecodeResult<T> {
+        match self {
+            Self::Supported(req) => Ok(req),
+            Self::Unsupported { .. } => Err(invalid_field_err!(context, field, "received invalid level")),
+        }
+    }
+}
+
+/// A well-formed drive request asking for an operation or an information class this crate does
+/// not implement.
+pub(crate) enum UnsupportedDriveIoRequest {
+    /// IRP_MJ_SET_VOLUME_INFORMATION, which this crate never performs.
+    SetVolumeInformation {
+        device_io_request: DeviceIoRequest,
+        /// The request's Length field, which the response MUST echo.
+        length: u32,
+    },
+    SetInformation {
+        device_io_request: DeviceIoRequest,
+        /// The request's Length field, which the response MUST echo.
+        length: u32,
+    },
+    QueryVolumeInformation(DeviceIoRequest),
+    QueryDirectory(DeviceIoRequest),
+    /// IRP_MJ_DIRECTORY_CONTROL with a MinorFunction MS-RDPEFS does not describe.
+    DirectoryControl(DeviceIoRequest),
+}
+
 /// [2.2.3.3] Server Drive I/O Request (DR_DRIVE_CORE_DEVICE_IOREQUEST)
 ///
 /// [2.2.3.3]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpefs/89bb51af-c54d-40fb-81c1-d1bb353c4536
@@ -2096,37 +2435,102 @@ pub enum ServerDriveIoRequest {
 
 impl ServerDriveIoRequest {
     pub fn decode(dev_io_req: DeviceIoRequest, src: &mut ReadCursor<'_>) -> DecodeResult<Self> {
-        match dev_io_req.major_function {
-            MajorFunction::Create => Ok(DeviceCreateRequest::decode(dev_io_req, src)?.into()),
-            MajorFunction::Close => Ok(DeviceCloseRequest::decode(dev_io_req).into()),
-            MajorFunction::Read => Ok(DeviceReadRequest::decode(dev_io_req, src)?.into()),
-            MajorFunction::Write => Ok(DeviceWriteRequest::decode(dev_io_req, src)?.into()),
-            MajorFunction::FlushBuffers => Ok(DeviceFlushBuffersRequest::decode(dev_io_req).into()),
-            MajorFunction::DeviceControl => Ok(DeviceControlRequest::<AnyIoCtlCode>::decode(dev_io_req, src)?.into()),
+        match Self::decode_or_unsupported(dev_io_req, src)? {
+            Ok(req) => Ok(req),
+            Err(UnsupportedDriveIoRequest::SetVolumeInformation { .. }) => Err(unsupported_value_err!(
+                "ServerDriveIoRequest::decode",
+                "MajorFunction",
+                "unsupported value".to_owned()
+            )),
+            // If MajorFunction is set to IRP_MJ_DIRECTORY_CONTROL and MinorFunction is set to any other value, we've encountered a server bug.
+            Err(UnsupportedDriveIoRequest::DirectoryControl(_)) => Err(invalid_field_err!(
+                "ServerDriveIoRequest::decode",
+                "MinorFunction",
+                "invalid value"
+            )),
+            Err(
+                UnsupportedDriveIoRequest::SetInformation { .. }
+                | UnsupportedDriveIoRequest::QueryVolumeInformation(_)
+                | UnsupportedDriveIoRequest::QueryDirectory(_),
+            ) => Err(invalid_field_err!(
+                "ServerDriveIoRequest::decode",
+                "FsInformationClass",
+                "received invalid level"
+            )),
+        }
+    }
+
+    /// Decodes a request like [`Self::decode`], but returns well-formed requests this crate does
+    /// not implement as [`UnsupportedDriveIoRequest`] instead of an error, so that they can be
+    /// completed with a failure status.
+    pub(crate) fn decode_or_unsupported(
+        dev_io_req: DeviceIoRequest,
+        src: &mut ReadCursor<'_>,
+    ) -> DecodeResult<Result<Self, UnsupportedDriveIoRequest>> {
+        let req = match dev_io_req.major_function {
+            MajorFunction::Create => DeviceCreateRequest::decode(dev_io_req, src)?.into(),
+            MajorFunction::Close => DeviceCloseRequest::decode(dev_io_req).into(),
+            MajorFunction::Read => DeviceReadRequest::decode(dev_io_req, src)?.into(),
+            MajorFunction::Write => DeviceWriteRequest::decode(dev_io_req, src)?.into(),
+            MajorFunction::FlushBuffers => DeviceFlushBuffersRequest::decode(dev_io_req).into(),
+            MajorFunction::DeviceControl => DeviceControlRequest::<AnyIoCtlCode>::decode(dev_io_req, src)?.into(),
             MajorFunction::QueryVolumeInformation => {
-                Ok(ServerDriveQueryVolumeInformationRequest::decode(dev_io_req, src)?.into())
+                match ServerDriveQueryVolumeInformationRequest::decode_class(dev_io_req, src)? {
+                    ClassDecode::Supported(req) => req.into(),
+                    ClassDecode::Unsupported { device_io_request, .. } => {
+                        return Ok(Err(UnsupportedDriveIoRequest::QueryVolumeInformation(
+                            device_io_request,
+                        )));
+                    }
+                }
             }
-            MajorFunction::QueryInformation => Ok(ServerDriveQueryInformationRequest::decode(dev_io_req, src)?.into()),
-            MajorFunction::SetInformation => Ok(ServerDriveSetInformationRequest::decode(dev_io_req, src)?.into()),
+            MajorFunction::QueryInformation => ServerDriveQueryInformationRequest::decode(dev_io_req, src)?.into(),
+            MajorFunction::SetInformation => match ServerDriveSetInformationRequest::decode_class(dev_io_req, src)? {
+                ClassDecode::Supported(req) => req.into(),
+                ClassDecode::Unsupported {
+                    device_io_request,
+                    length,
+                } => {
+                    return Ok(Err(UnsupportedDriveIoRequest::SetInformation {
+                        device_io_request,
+                        length,
+                    }));
+                }
+            },
             MajorFunction::DirectoryControl => match dev_io_req.minor_function {
                 MinorFunction::IRP_MN_QUERY_DIRECTORY => {
-                    Ok(ServerDriveQueryDirectoryRequest::decode(dev_io_req, src)?.into())
+                    match ServerDriveQueryDirectoryRequest::decode_class(dev_io_req, src)? {
+                        ClassDecode::Supported(req) => req.into(),
+                        ClassDecode::Unsupported { device_io_request, .. } => {
+                            return Ok(Err(UnsupportedDriveIoRequest::QueryDirectory(device_io_request)));
+                        }
+                    }
                 }
                 MinorFunction::IRP_MN_NOTIFY_CHANGE_DIRECTORY => {
-                    Ok(ServerDriveNotifyChangeDirectoryRequest::decode(dev_io_req, src)?.into())
+                    ServerDriveNotifyChangeDirectoryRequest::decode(dev_io_req, src)?.into()
                 }
-                // If MajorFunction is set to IRP_MJ_DIRECTORY_CONTROL and MinorFunction is set to any other value, we've encountered a server bug.
-                _ => Err(invalid_field_err!( "ServerDriveIoRequest::decode",
-                    "MinorFunction",
-                    "invalid value", in: src)),
+                _ => {
+                    // The protocol defines no body for other minor functions, so everything after the
+                    // header is ignored. This also discards trailing data the processor would otherwise
+                    // reject: with no declared length there is nothing to tell a body from trailing data.
+                    src.advance(src.len());
+                    return Ok(Err(UnsupportedDriveIoRequest::DirectoryControl(dev_io_req)));
+                }
             },
-            MajorFunction::LockControl => Ok(ServerDriveLockControlRequest::decode(dev_io_req, src)?.into()),
-            MajorFunction::QuerySecurity => Ok(ServerDriveQuerySecurityRequest::decode(dev_io_req, src)?.into()),
-            MajorFunction::SetSecurity => Ok(ServerDriveSetSecurityRequest::decode(dev_io_req, src)?.into()),
-            MajorFunction::SetVolumeInformation => Err(unsupported_value_err!( "ServerDriveIoRequest::decode",
-                "MajorFunction",
-                "unsupported value".to_owned(), in: src)),
-        }
+            MajorFunction::LockControl => ServerDriveLockControlRequest::decode(dev_io_req, src)?.into(),
+            MajorFunction::QuerySecurity => ServerDriveQuerySecurityRequest::decode(dev_io_req, src)?.into(),
+            MajorFunction::SetSecurity => ServerDriveSetSecurityRequest::decode(dev_io_req, src)?.into(),
+            MajorFunction::SetVolumeInformation => {
+                // Never performed, so the request body only needs to be well-framed.
+                let (_, length, _) = ServerDriveSetVolumeInformationRequest::decode_frame(src)?;
+                return Ok(Err(UnsupportedDriveIoRequest::SetVolumeInformation {
+                    device_io_request: dev_io_req,
+                    length,
+                }));
+            }
+        };
+
+        Ok(Ok(req))
     }
 }
 
@@ -2333,6 +2737,47 @@ impl DeviceCreateRequest {
     }
 }
 
+/// Server Create Request (`DR_PRN_CREATE_REQ`, [2.2.2.7]).
+///
+/// A [`DeviceCreateRequest`] cannot carry this request: its encoding always ends the path with a NUL terminator, which
+/// makes PathLength 2 for an empty path, while a printer create has no path and MUST write PathLength 0.
+/// The other fields are unused and ignored by the client (MS-RDPEPC 2.2.2.7); they take the values of the Windows
+/// request in the specification's example (MS-RDPEPC 4.1.7).
+///
+/// [2.2.2.7]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpepc/7f28e93f-3f56-49b4-a00e-6f02bf6ac569
+#[derive(Debug, PartialEq, Clone)]
+pub(crate) struct PrinterCreateRequest {
+    /// The MajorFunction field in this header MUST be set to IRP_MJ_CREATE.
+    pub(crate) device_io_request: DeviceIoRequest,
+}
+
+impl PrinterCreateRequest {
+    const FIXED_PART_SIZE: usize = 4  // DesiredAccess
+                                 + 8  // AllocationSize
+                                 + 4  // FileAttributes
+                                 + 4  // SharedAccess
+                                 + 4  // Disposition
+                                 + 4  // CreateOptions
+                                 + 4; // PathLength
+
+    pub(crate) fn encode(&self, dst: &mut WriteCursor<'_>) -> EncodeResult<()> {
+        ensure_size!(ctx: "PrinterCreateRequest", in: dst, size: self.size());
+        self.device_io_request.encode(dst)?;
+        dst.write_u32(0x0012_019F); // DesiredAccess
+        dst.write_u64(0); // AllocationSize
+        dst.write_u32(0); // FileAttributes
+        dst.write_u32(SharedAccess::FILE_SHARE_READ.bits() | SharedAccess::FILE_SHARE_WRITE.bits()); // SharedAccess
+        dst.write_u32(CreateDisposition::FILE_OPEN.into()); // Disposition
+        dst.write_u32(CreateOptions::FILE_NON_DIRECTORY_FILE.bits()); // CreateOptions
+        dst.write_u32(0); // PathLength
+        Ok(())
+    }
+
+    pub(crate) fn size(&self) -> usize {
+        self.device_io_request.size() + Self::FIXED_PART_SIZE
+    }
+}
+
 bitflags! {
     /// DesiredAccess can be interpreted as either
     /// [2.2.13.1.1] File_Pipe_Printer_Access_Mask \[MS-SMB2\] or [2.2.13.1.2] Directory_Access_Mask \[MS-SMB2\]
@@ -2431,7 +2876,12 @@ bitflags! {
 bitflags! {
     /// Specified in [2.2.13] SMB2 CREATE Request
     ///
+    /// Undefined bits are kept so a decoded value round-trips, which makes `all()` every bit rather than the
+    /// three sharing modes. A request must not send it: [2.1.5.1] Server Requests an Open of a File fails an open
+    /// with `STATUS_INVALID_PARAMETER` when ShareAccess has any other bit.
+    ///
     /// [2.2.13]: https://docs.microsoft.com/en-us/openspecs/windows_protocols/ms-smb2/e8fb45c1-a03d-44ca-b7ae-47385cfd7997
+    /// [2.1.5.1]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-fsa/8ada5fbe-db4e-49fd-aef6-20d54b748e40
     #[derive(Debug, PartialEq, Clone)]
     pub struct SharedAccess: u32 {
         const FILE_SHARE_READ = 0x00000001;
@@ -2532,10 +2982,46 @@ impl DeviceCreateResponse {
         Ok(())
     }
 
+    /// Decodes the body of a create response.
+    ///
+    /// [MS-RDPEFS] 2.2.1.5.1 lets a client skip `Information` when `IoStatus` is `STATUS_SUCCESS`, and the server then
+    /// takes it as 0 (`FILE_SUPERSEDED`); all Windows clients do so for a printer (footnote 7).
+    /// A response with any other status still has to carry the field here; a printer's goes through
+    /// [`Self::decode_printer`].
+    ///
+    /// [MS-RDPEFS]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpefs/34d9de58-b2b5-40b6-b970-f82d4603bdb5
     pub fn decode(device_io_reply: DeviceIoResponse, src: &mut ReadCursor<'_>) -> DecodeResult<Self> {
-        ensure_size!(ctx: Self::NAME, in: src, size: 5);
+        ensure_size!(ctx: Self::NAME, in: src, size: 4 /* FileId */);
         let file_id = src.read_u32();
-        let information = Information::from_bits_retain(src.read_u8());
+        let information = if device_io_reply.io_status == NtStatus::SUCCESS && src.is_empty() {
+            Information::empty()
+        } else {
+            ensure_size!(ctx: Self::NAME, in: src, size: 1 /* Information */);
+            Information::from_bits_retain(src.read_u8())
+        };
+
+        Ok(Self {
+            device_io_reply,
+            file_id,
+            information,
+        })
+    }
+
+    /// Decodes the body of a printer's create response, the [MS-RDPEPC 2.2.2.10] Client Printer Create Response
+    /// (`DR_PRN_CREATE_RSP`).
+    ///
+    /// That message is the completion header and `FileId` and nothing else, whatever the status.
+    /// So `Information` is read when the response has it, and is 0 when the response ends at `FileId`.
+    ///
+    /// [MS-RDPEPC 2.2.2.10]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpepc/2654f0b5-0694-4d4d-997f-1e9bf2e1caeb
+    pub fn decode_printer(device_io_reply: DeviceIoResponse, src: &mut ReadCursor<'_>) -> DecodeResult<Self> {
+        ensure_size!(ctx: Self::NAME, in: src, size: 4 /* FileId */);
+        let file_id = src.read_u32();
+        let information = if src.is_empty() {
+            Information::empty()
+        } else {
+            Information::from_bits_retain(src.read_u8())
+        };
 
         Ok(Self {
             device_io_reply,
@@ -4017,28 +4503,36 @@ impl ServerDriveQueryDirectoryRequest {
     const FIXED_PART_SIZE: usize = 4 /* FsInformationClass */ + 1 /* InitialQuery */ + 4 /* PathLength */ + 23 /* Padding */;
 
     pub fn decode(device_io_request: DeviceIoRequest, src: &mut ReadCursor<'_>) -> DecodeResult<Self> {
+        Self::decode_class(device_io_request, src)?
+            .supported_or_invalid("ServerDriveQueryDirectoryRequest::decode", "file_info_class_lvl")
+    }
+
+    fn decode_class(device_io_request: DeviceIoRequest, src: &mut ReadCursor<'_>) -> DecodeResult<ClassDecode<Self>> {
         ensure_fixed_part_size!(in: src);
         let file_info_class_lvl = FileInformationClassLevel::from(src.read_u32());
-
-        // This field MUST contain one of the following values
-        match file_info_class_lvl {
-            FileInformationClassLevel::FILE_DIRECTORY_INFORMATION
-            | FileInformationClassLevel::FILE_FULL_DIRECTORY_INFORMATION
-            | FileInformationClassLevel::FILE_BOTH_DIRECTORY_INFORMATION
-            | FileInformationClassLevel::FILE_NAMES_INFORMATION => {}
-            _ => {
-                return Err(invalid_field_err!( "ServerDriveQueryDirectoryRequest::decode",
-                    "file_info_class_lvl",
-                    "received invalid level", in: src));
-            }
-        }
-
         let initial_query = src.read_u8();
-        let path_length = cast_length!("ServerDriveQueryDirectoryRequest", "path_length", src.read_u32(), in: src)?;
+        let path_length_field = src.read_u32();
+        let path_length = cast_length!("ServerDriveQueryDirectoryRequest", "path_length", path_length_field, in: src)?;
         // Padding (23 bytes): An array of 23 bytes. This field is unused and MUST be ignored.
         read_padding!(src, 23);
 
         ensure_size!(in: src, size: path_length);
+
+        // This field MUST contain one of the following values.
+        if !matches!(
+            file_info_class_lvl,
+            FileInformationClassLevel::FILE_DIRECTORY_INFORMATION
+                | FileInformationClassLevel::FILE_FULL_DIRECTORY_INFORMATION
+                | FileInformationClassLevel::FILE_BOTH_DIRECTORY_INFORMATION
+                | FileInformationClassLevel::FILE_NAMES_INFORMATION
+        ) {
+            read_padding!(src, path_length);
+            return Ok(ClassDecode::Unsupported {
+                device_io_request,
+                length: path_length_field,
+            });
+        }
+
         let path = if initial_query == 0 {
             // MS-RDPEFS explicitly ignores the continuation path, including its
             // declared length and contents.
@@ -4048,12 +4542,12 @@ impl ServerDriveQueryDirectoryRequest {
             decode_string(src.read_slice(path_length), CharacterSet::Unicode, true)?
         };
 
-        Ok(Self {
+        Ok(ClassDecode::Supported(Self {
             device_io_request,
             file_info_class_lvl,
             initial_query,
             path,
-        })
+        }))
     }
 
     pub fn encode(&self, dst: &mut WriteCursor<'_>) -> EncodeResult<()> {
@@ -4172,7 +4666,11 @@ impl ClientDriveQueryDirectoryResponse {
         ensure_size!(ctx: Self::NAME, in: src, size: 4);
         let length = cast_length!(Self::NAME, "Length", src.read_u32())?;
         let buffer = if length == 0 {
-            read_padding!(src, 1); // Padding, mirrors the encode-side FreeRDP interop quirk above.
+            // Padding, mirrors the encode-side FreeRDP interop quirk above. The field is optional per
+            // MS-RDPEFS 2.2.3.4.10, so it is only skipped when present.
+            if !src.is_empty() {
+                read_padding!(src, 1);
+            }
             None
         } else {
             ensure_size!(ctx: Self::NAME, in: src, size: length);
@@ -4213,35 +4711,42 @@ impl ServerDriveQueryVolumeInformationRequest {
     const FIXED_PART_SIZE: usize = 4 /* FsInformationClass */ + 4 /* Length */ + 24 /* Padding */;
 
     pub fn decode(dev_io_req: DeviceIoRequest, src: &mut ReadCursor<'_>) -> DecodeResult<Self> {
+        Self::decode_class(dev_io_req, src)?
+            .supported_or_invalid("ServerDriveQueryVolumeInformationRequest::decode", "fs_info_class_lvl")
+    }
+
+    fn decode_class(dev_io_req: DeviceIoRequest, src: &mut ReadCursor<'_>) -> DecodeResult<ClassDecode<Self>> {
         ensure_fixed_part_size!(in: src);
         let fs_info_class_lvl = FileSystemInformationClassLevel::from(src.read_u32());
-
-        // This field MUST contain one of the following values.
-        match fs_info_class_lvl {
-            FileSystemInformationClassLevel::FILE_FS_VOLUME_INFORMATION
-            | FileSystemInformationClassLevel::FILE_FS_SIZE_INFORMATION
-            | FileSystemInformationClassLevel::FILE_FS_ATTRIBUTE_INFORMATION
-            | FileSystemInformationClassLevel::FILE_FS_FULL_SIZE_INFORMATION
-            | FileSystemInformationClassLevel::FILE_FS_DEVICE_INFORMATION => {}
-            _ => {
-                return Err(invalid_field_err!( "ServerDriveQueryVolumeInformationRequest::decode",
-                        "fs_info_class_lvl",
-                        "received invalid level", in: src));
-            }
-        }
 
         // We only need to read the buffer up to the FileInformationClass to get the job done, so the rest of the fields in
         // this structure are discarded. See FreeRDP:
         // https://github.com/FreeRDP/FreeRDP/blob/511444a65e7aa2f537c5e531fa68157a50c1bd4d/channels/drive/client/drive_main.c#L464
-        let length = cast_length!("ServerDriveQueryVolumeInformationRequest", "length", src.read_u32(), in: src)?; // Length
+        let length_field = src.read_u32(); // Length
+        let length = cast_length!("ServerDriveQueryVolumeInformationRequest", "length", length_field, in: src)?;
         read_padding!(src, 24); // Padding
         ensure_size!(in: src, size: length);
         read_padding!(src, length); // QueryVolumeBuffer
 
-        Ok(Self {
+        // This field MUST contain one of the following values.
+        if !matches!(
+            fs_info_class_lvl,
+            FileSystemInformationClassLevel::FILE_FS_VOLUME_INFORMATION
+                | FileSystemInformationClassLevel::FILE_FS_SIZE_INFORMATION
+                | FileSystemInformationClassLevel::FILE_FS_ATTRIBUTE_INFORMATION
+                | FileSystemInformationClassLevel::FILE_FS_FULL_SIZE_INFORMATION
+                | FileSystemInformationClassLevel::FILE_FS_DEVICE_INFORMATION
+        ) {
+            return Ok(ClassDecode::Unsupported {
+                device_io_request: dev_io_req,
+                length: length_field,
+            });
+        }
+
+        Ok(ClassDecode::Supported(Self {
             device_io_request: dev_io_req,
             fs_info_class_lvl,
-        })
+        }))
     }
 
     /// A request built by this crate never carries a QueryVolumeBuffer: decode already
@@ -4272,15 +4777,15 @@ pub struct ServerDriveSetVolumeInformationRequest {
     ///
     /// Implementations may reject relabeling according to their local security
     /// policy, but retaining the value keeps the request fully decoded.
-    pub volume_label: String,
+    pub volume_label: UnframedString,
 }
 
 impl ServerDriveSetVolumeInformationRequest {
     const FIXED_PART_SIZE: usize = 4 /* FsInformationClass */ + 4 /* Length */ + 24 /* Padding */;
 
     pub fn decode(device_io_request: DeviceIoRequest, src: &mut ReadCursor<'_>) -> DecodeResult<Self> {
-        ensure_fixed_part_size!(in: src);
-        let fs_info_class_lvl = FileSystemInformationClassLevel::from(src.read_u32());
+        let (fs_info_class_lvl, set_volume_buffer_length, buffer) = Self::decode_frame(src)?;
+        // This field MUST contain the following value.
         if fs_info_class_lvl != FileSystemInformationClassLevel::FILE_FS_LABEL_INFORMATION {
             return Err(invalid_field_err!(
                 "ServerDriveSetVolumeInformationRequest::decode",
@@ -4289,15 +4794,6 @@ impl ServerDriveSetVolumeInformationRequest {
             ));
         }
 
-        let set_volume_buffer_length = src.read_u32();
-        read_padding!(src, 24);
-        let length = cast_length!(
-            "ServerDriveSetVolumeInformationRequest",
-            "set_volume_buffer_length",
-            set_volume_buffer_length
-        )?;
-        ensure_size!(in: src, size: length);
-        let buffer = src.read_slice(length);
         if buffer.len() < 4 {
             return Err(invalid_field_err!(
                 "ServerDriveSetVolumeInformationRequest::decode",
@@ -4310,27 +4806,29 @@ impl ServerDriveSetVolumeInformationRequest {
             "volume_label_length",
             u32::from_le_bytes([buffer[0], buffer[1], buffer[2], buffer[3]])
         )?;
-        let label_end = 4usize.checked_add(label_length).ok_or_else(|| {
-            invalid_field_err!(
-                "ServerDriveSetVolumeInformationRequest::decode",
-                "volume_label_length",
-                "too large"
-            )
-        })?;
-        if label_end > buffer.len() || label_length % 2 != 0 {
-            return Err(invalid_field_err!(
-                "ServerDriveSetVolumeInformationRequest::decode",
-                "volume_label_length",
-                "invalid label length"
-            ));
-        }
-        let volume_label = decode_string(&buffer[4..label_end], CharacterSet::Unicode, false)?;
+        let volume_label = UnframedString::decode_from_byte_len(&mut ReadCursor::new(&buffer[4..]), label_length)?;
 
         Ok(Self {
             device_io_request,
             set_volume_buffer_length,
             volume_label,
         })
+    }
+
+    /// Reads the FsInformationClass, the Length field and the SetVolumeBuffer it declares.
+    fn decode_frame<'a>(src: &mut ReadCursor<'a>) -> DecodeResult<(FileSystemInformationClassLevel, u32, &'a [u8])> {
+        ensure_fixed_part_size!(in: src);
+        let fs_info_class_lvl = FileSystemInformationClassLevel::from(src.read_u32());
+        let set_volume_buffer_length = src.read_u32();
+        read_padding!(src, 24);
+        let length = cast_length!(
+            "ServerDriveSetVolumeInformationRequest",
+            "set_volume_buffer_length",
+            set_volume_buffer_length
+        )?;
+        ensure_size!(in: src, size: length);
+
+        Ok((fs_info_class_lvl, set_volume_buffer_length, src.read_slice(length)))
     }
 }
 
@@ -4480,10 +4978,12 @@ pub struct FileFsVolumeInformation {
     pub volume_creation_time: i64,
     pub volume_serial_number: u32,
     pub supports_objects: Boolean,
-    pub volume_label: String,
+    pub volume_label: UnframedString,
 }
 
 impl FileFsVolumeInformation {
+    const TERMINATOR_SIZE: usize = 2;
+
     pub fn encode(&self, dst: &mut WriteCursor<'_>) -> EncodeResult<()> {
         ensure_size!(in: dst, size: self.size());
         dst.write_i64(self.volume_creation_time);
@@ -4491,11 +4991,12 @@ impl FileFsVolumeInformation {
         dst.write_u32(cast_length!(
             "FileFsVolumeInformation::encode",
             "volume_label_length",
-            encoded_str_len(&self.volume_label, CharacterSet::Unicode, true), in: dst)?);
+            self.volume_label.wire_size() + Self::TERMINATOR_SIZE, in: dst)?);
         dst.write_u8(self.supports_objects.into());
         // MS-RDPEFS requires the FileFsVolumeInformation reserved byte to be
         // omitted from the RDPDR query-volume response.
-        write_string_to_cursor(dst, &self.volume_label, CharacterSet::Unicode, true)?;
+        self.volume_label.encode_into(dst)?;
+        dst.write_u16(0);
         Ok(())
     }
 
@@ -4507,7 +5008,12 @@ impl FileFsVolumeInformation {
         let supports_objects = Boolean::from(src.read_u8());
         // MS-RDPEFS omits the FileFsVolumeInformation reserved byte from this response, matching encode above.
         ensure_size!(ctx: "FileFsVolumeInformation", in: src, size: volume_label_length);
-        let volume_label = decode_string(src.read_slice(volume_label_length), CharacterSet::Unicode, true)?;
+        let bytes = src.read_slice(volume_label_length);
+        let count = bytes
+            .chunks_exact(2)
+            .position(|unit| unit == [0, 0])
+            .unwrap_or(bytes.len() / 2);
+        let volume_label = UnframedString::decode(&mut ReadCursor::new(bytes), count)?;
 
         Ok(Self {
             volume_creation_time,
@@ -4522,7 +5028,8 @@ impl FileFsVolumeInformation {
         + 4 // VolumeSerialNumber
         + 4 // VolumeLabelLength
         + 1 // SupportsObjects
-        + encoded_str_len(&self.volume_label, CharacterSet::Unicode, true)
+        + self.volume_label.wire_size() // VolumeLabel
+        + Self::TERMINATOR_SIZE // Null terminator
     }
 }
 
@@ -4577,7 +5084,7 @@ impl FileFsSizeInformation {
 pub struct FileFsAttributeInformation {
     pub file_system_attributes: FileSystemAttributes,
     pub max_component_name_len: u32,
-    pub file_system_name: String,
+    pub file_system_name: UnframedString,
 }
 
 impl FileFsAttributeInformation {
@@ -4588,8 +5095,8 @@ impl FileFsAttributeInformation {
         dst.write_u32(cast_length!(
             "FileFsAttributeInformation::encode",
             "file_system_name_length",
-            encoded_str_len(&self.file_system_name, CharacterSet::Unicode, false), in: dst)?);
-        write_string_to_cursor(dst, &self.file_system_name, CharacterSet::Unicode, false)?;
+            self.file_system_name.wire_size(), in: dst)?);
+        self.file_system_name.encode_into(dst)?;
         Ok(())
     }
 
@@ -4600,7 +5107,10 @@ impl FileFsAttributeInformation {
         let file_system_name_length =
             cast_length!("FileFsAttributeInformation", "file_system_name_length", src.read_u32())?;
         ensure_size!(ctx: "FileFsAttributeInformation", in: src, size: file_system_name_length);
-        let file_system_name = decode_string(src.read_slice(file_system_name_length), CharacterSet::Unicode, false)?;
+        let file_system_name = UnframedString::decode(
+            &mut ReadCursor::new(src.read_slice(file_system_name_length)),
+            file_system_name_length / 2,
+        )?;
 
         Ok(Self {
             file_system_attributes,
@@ -4613,7 +5123,7 @@ impl FileFsAttributeInformation {
         4 // FileSystemAttributes
         + 4 // MaximumComponentNameLength
         + 4 // FileSystemNameLength
-        + encoded_str_len(&self.file_system_name, CharacterSet::Unicode, false)
+        + self.file_system_name.wire_size() // FileSystemName
     }
 }
 
@@ -5034,33 +5544,43 @@ impl ServerDriveSetInformationRequest {
     const FIXED_PART_SIZE: usize = 4 /* FileInformationClass */ + 4 /* Length */ + 24 /* Padding */;
 
     pub fn decode(dev_io_req: DeviceIoRequest, src: &mut ReadCursor<'_>) -> DecodeResult<Self> {
+        Self::decode_class(dev_io_req, src)?.supported_or_invalid(
+            "ServerDriveSetInformationRequest::decode",
+            "file_information_class_level",
+        )
+    }
+
+    fn decode_class(dev_io_req: DeviceIoRequest, src: &mut ReadCursor<'_>) -> DecodeResult<ClassDecode<Self>> {
         ensure_fixed_part_size!(in: src);
         let file_information_class_level = FileInformationClassLevel::from(src.read_u32());
-
-        // This field MUST contain one of the following values.
-        match file_information_class_level {
-            FileInformationClassLevel::FILE_BASIC_INFORMATION
-            | FileInformationClassLevel::FILE_END_OF_FILE_INFORMATION
-            | FileInformationClassLevel::FILE_DISPOSITION_INFORMATION
-            | FileInformationClassLevel::FILE_RENAME_INFORMATION
-            | FileInformationClassLevel::FILE_ALLOCATION_INFORMATION => {}
-            _ => {
-                return Err(invalid_field_err!( "ServerDriveSetInformationRequest::decode",
-                    "file_information_class_level",
-                    "received invalid level", in: src));
-            }
-        };
-
-        let length = cast_length!("ServerDriveSetInformationRequest", "length", src.read_u32(), in: src)?;
+        let length_field = src.read_u32();
+        let length = cast_length!("ServerDriveSetInformationRequest", "length", length_field, in: src)?;
 
         read_padding!(src, 24); // Padding
 
+        // This field MUST contain one of the following values.
+        if !matches!(
+            file_information_class_level,
+            FileInformationClassLevel::FILE_BASIC_INFORMATION
+                | FileInformationClassLevel::FILE_END_OF_FILE_INFORMATION
+                | FileInformationClassLevel::FILE_DISPOSITION_INFORMATION
+                | FileInformationClassLevel::FILE_RENAME_INFORMATION
+                | FileInformationClassLevel::FILE_ALLOCATION_INFORMATION
+        ) {
+            ensure_size!(in: src, size: length);
+            read_padding!(src, length); // SetBuffer
+            return Ok(ClassDecode::Unsupported {
+                device_io_request: dev_io_req,
+                length: length_field,
+            });
+        }
+
         let set_buffer = FileInformationClass::decode(file_information_class_level, length, src)?;
 
-        Ok(Self {
+        Ok(ClassDecode::Supported(Self {
             device_io_request: dev_io_req,
             set_buffer,
-        })
+        }))
     }
 
     pub fn encode(&self, dst: &mut WriteCursor<'_>) -> EncodeResult<()> {
@@ -5237,13 +5757,23 @@ impl FileAllocationInformation {
 /// [2.2.3.4.9]: https://docs.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpefs/16b893d5-5d8b-49d1-8dcb-ee21e7612970
 #[derive(Debug, PartialEq, Clone)]
 pub struct ClientDriveSetInformationResponse {
-    device_io_reply: DeviceIoResponse,
+    pub(crate) device_io_reply: DeviceIoResponse,
     /// This field MUST be equal to the Length field in the Server Drive Set Information Request (section 2.2.3.3.9).
-    length: u32,
+    pub(crate) length: u32,
 }
 
 impl ClientDriveSetInformationResponse {
     const NAME: &'static str = "DR_DRIVE_SET_INFORMATION_RSP";
+
+    /// Returns the device and completion identifiers and the operation status.
+    pub fn device_io_reply(&self) -> &DeviceIoResponse {
+        &self.device_io_reply
+    }
+
+    /// Returns the length acknowledged by the client.
+    pub fn length(&self) -> u32 {
+        self.length
+    }
 
     pub fn new(req: &ServerDriveSetInformationRequest, io_status: NtStatus) -> EncodeResult<Self> {
         Ok(Self {
@@ -5598,12 +6128,12 @@ mod tests {
             volume_creation_time: 0,
             volume_serial_number: 0,
             supports_objects: Boolean::from(0),
-            volume_label: "C".to_owned(),
+            volume_label: "C".into(),
         };
         let attributes = FileFsAttributeInformation {
             file_system_attributes: FileSystemAttributes::empty(),
             max_component_name_len: 255,
-            file_system_name: "NTFS".to_owned(),
+            file_system_name: "NTFS".into(),
         };
 
         let mut volume_bytes = vec![0; volume.size()];
@@ -5643,7 +6173,7 @@ mod tests {
                 FileFsAttributeInformation {
                     file_system_attributes: FileSystemAttributes::FILE_NAMED_STREAMS,
                     max_component_name_len: 255,
-                    file_system_name: "NTFS".to_owned(),
+                    file_system_name: "NTFS".into(),
                 }
                 .into(),
             ),
@@ -5919,7 +6449,8 @@ mod tests {
             .expect("valid set-volume request");
 
         assert_eq!(decoded.device_io_request, request);
-        assert_eq!(decoded.volume_label, "CD");
+        // oracle: reference std::char::decode_utf16
+        assert_eq!(decoded.volume_label.to_native().unwrap(), "CD");
 
         payload[4..8].copy_from_slice(&4u32.to_le_bytes()); // Length
         assert!(ServerDriveSetVolumeInformationRequest::decode(request, &mut ReadCursor::new(&payload)).is_err());

@@ -20,6 +20,8 @@ use ironrdp_pdu::gcc::{ChannelDef, ChannelName, ChannelOptions};
 use ironrdp_pdu::rdp::vc::ChannelControlFlags;
 use ironrdp_pdu::x224::X224;
 use ironrdp_pdu::{PduResult, decode_err, mcs};
+#[cfg(feature = "rdpsec")]
+use ironrdp_rdpsec::SharedSecurity;
 
 // Re-export ironrdp_pdu crate for convenience
 #[rustfmt::skip] // Do not re-order this pub use.
@@ -95,6 +97,11 @@ impl fmt::Debug for SvcMessage {
 }
 
 impl SvcMessage {
+    /// Returns the encoded PDU size without SVC channel framing headers.
+    pub fn unframed_pdu_size(&self) -> usize {
+        self.pdu.size()
+    }
+
     /// Adds additional SVC header flags to the message.
     #[must_use]
     pub fn with_flags(mut self, flags: ChannelFlags) -> Self {
@@ -134,6 +141,9 @@ pub enum CompressionCondition {
     Always,
 }
 
+/// Callback that decompresses one static-channel chunk.
+type ChunkDecompressor<'a> = dyn FnMut(&[u8], ChannelControlFlags) -> Result<Vec<u8>, &'static str> + 'a;
+
 /// A static virtual channel.
 #[derive(Debug)]
 pub struct StaticVirtualChannel {
@@ -143,18 +153,30 @@ pub struct StaticVirtualChannel {
 
 impl StaticVirtualChannel {
     pub fn new<T: SvcProcessor + 'static>(channel_processor: T) -> Self {
-        Self {
+        let mut channel = Self {
             channel_processor: Box::new(channel_processor),
             chunk_processor: ChunkProcessor::new(),
-        }
+        };
+        channel.apply_set_max_message_size(None);
+        channel
     }
 
     pub fn channel_name(&self) -> ChannelName {
         self.channel_processor.channel_name()
     }
 
+    /// Bounds this channel's messages by `max_message_size` unless its processor sets a limit of its own.
+    fn apply_set_max_message_size(&mut self, max_message_size: Option<usize>) {
+        self.chunk_processor.max_message_size = self.channel_processor.max_message_size().or(max_message_size);
+    }
+
     pub fn compression_condition(&self) -> CompressionCondition {
         self.channel_processor.compression_condition()
+    }
+
+    /// Returns the channel options sent in the GCC Client Network Data block.
+    pub fn channel_options(&self) -> ChannelOptions {
+        self.channel_processor.channel_options()
     }
 
     pub fn start(&mut self) -> PduResult<Vec<SvcMessage>> {
@@ -164,8 +186,34 @@ impl StaticVirtualChannel {
     /// Processes a payload received on the virtual channel. Returns a vector of PDUs to be sent back
     /// to the server. If no PDUs are to be sent, an empty vector is returned.
     pub fn process(&mut self, payload: &[u8]) -> PduResult<Vec<SvcMessage>> {
-        if let Some(payload) = self.dechunkify(payload).map_err(|e| decode_err!(e))? {
-            return self.channel_processor.process(&payload);
+        self.process_inner(payload, None)
+    }
+
+    /// Processes a payload, decompressing each compressed or history-resetting chunk with
+    /// `decompress` before reassembly.
+    ///
+    /// `decompress` receives the chunk's bytes and its Channel PDU Header flags, and
+    /// returns the uncompressed chunk. It is called for chunks carrying
+    /// CHANNEL_PACKET_COMPRESSED or CHANNEL_PACKET_FLUSHED.
+    pub fn process_with_decompression<F>(&mut self, payload: &[u8], mut decompress: F) -> PduResult<Vec<SvcMessage>>
+    where
+        F: FnMut(&[u8], ChannelControlFlags) -> Result<Vec<u8>, &'static str>,
+    {
+        self.process_inner(payload, Some(&mut decompress))
+    }
+
+    fn process_inner(
+        &mut self,
+        payload: &[u8],
+        decompress: Option<&mut ChunkDecompressor<'_>>,
+    ) -> PduResult<Vec<SvcMessage>> {
+        let context = self.channel_processor.message_context();
+        if let Some((context, payload)) = self
+            .chunk_processor
+            .dechunkify(context, payload, decompress)
+            .map_err(|e| decode_err!(e))?
+        {
+            return self.channel_processor.process_with_context(context, &payload);
         }
 
         Ok(Vec::new())
@@ -185,10 +233,6 @@ impl StaticVirtualChannel {
 
     pub fn channel_processor_downcast_mut<T: SvcProcessor + 'static>(&mut self) -> Option<&mut T> {
         self.channel_processor.as_any_mut().downcast_mut()
-    }
-
-    fn dechunkify(&mut self, payload: &[u8]) -> DecodeResult<Option<Vec<u8>>> {
-        self.chunk_processor.dechunkify(payload)
     }
 }
 
@@ -300,6 +344,27 @@ pub trait SvcProcessor: AsAny + fmt::Debug + Send {
         }
     }
 
+    /// Limits inbound message bytes before static-channel fragments are retained.
+    ///
+    /// The limit excludes the channel PDU header and applies to both the advertised
+    /// plaintext length and accumulated wire bytes, including compressed messages.
+    /// It is captured when the static channel is constructed, and again when a static channel set's limit is applied.
+    /// The default preserves channels without a configured limit.
+    fn max_message_size(&self) -> Option<usize> {
+        None
+    }
+
+    /// Identifies the current recipient of a message, or returns `None` to discard incoming data.
+    /// Any change permanently discards the in-flight message, even if the original value returns.
+    /// Discarded fragments still undergo [3.1.5.2.2.1] Reassembly of Chunked Virtual Channel Data validation.
+    /// Only an unchanged `Some` value across all fragments delivers a message, so each recipient needs a unique value.
+    /// The default keeps all messages in the same context.
+    ///
+    /// [3.1.5.2.2.1]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/a542bf19-1c86-4c80-ab3e-61449653abf6
+    fn message_context(&self) -> Option<u64> {
+        Some(0)
+    }
+
     /// Start a channel, after the connection is established and the channel is joined.
     ///
     /// Returns a list of PDUs to be sent back.
@@ -312,6 +377,15 @@ pub trait SvcProcessor: AsAny + fmt::Debug + Send {
     ///
     /// Returns a list of PDUs to be sent back.
     fn process(&mut self, payload: &[u8]) -> PduResult<Vec<SvcMessage>>;
+
+    /// Processes a complete message in the context captured at its first fragment ([3.1.5.2.2.1]).
+    /// Processors with concurrently replaceable recipients must check the context again when delivering.
+    /// The default forwards to [`Self::process`].
+    ///
+    /// [3.1.5.2.2.1]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/a542bf19-1c86-4c80-ab3e-61449653abf6
+    fn process_with_context(&mut self, _context: u64, payload: &[u8]) -> PduResult<Vec<SvcMessage>> {
+        self.process(payload)
+    }
 }
 
 assert_obj_safe!(SvcProcessor);
@@ -327,18 +401,31 @@ assert_obj_safe!(SvcServerProcessor);
 /// ChunkProcessor is used to chunkify/de-chunkify static virtual channel PDUs.
 #[derive(Debug)]
 struct ChunkProcessor {
+    max_message_size: Option<usize>,
     /// Buffer for de-chunkification of clipboard PDUs. Everything bigger than ~1600 bytes is
     /// usually chunked when transferred over svc.
     chunked_pdu: Vec<u8>,
     /// Declared total length of the current chunk sequence.
     expected_length: Option<usize>,
+    /// Bytes accepted in the current sequence, including fragments whose payload was discarded.
+    ///
+    /// INVARIANT: This counts every fragment byte accepted since `expected_length` was set,
+    /// whether or not those bytes were retained in `chunked_pdu`.
+    received_length: usize,
+    /// Recipient captured at the first fragment, or `None` after that recipient was invalidated.
+    ///
+    /// INVARIANT: `chunked_pdu` is empty whenever this is `None`.
+    message_context: Option<u64>,
 }
 
 impl ChunkProcessor {
     fn new() -> Self {
         Self {
+            max_message_size: None,
             chunked_pdu: Vec::new(),
             expected_length: None,
+            received_length: 0,
+            message_context: None,
         }
     }
 
@@ -360,22 +447,53 @@ impl ChunkProcessor {
         Ok(results)
     }
 
-    /// Dechunkify a payload received on the virtual channel.
+    /// [3.1.5.2.2.1] Reassembly of Chunked Virtual Channel Data
     ///
-    /// If the payload is not chunked, returns the payload as-is.
-    /// For chunked payloads, returns `Ok(None)` until the last chunk is received, at which point
-    /// it returns `Ok(Some(payload))`.
-    fn dechunkify(&mut self, payload: &[u8]) -> DecodeResult<Option<Vec<u8>>> {
+    /// Reassembles a message for the context captured at its first fragment.
+    /// Returns `None` until complete, or when discarding an invalidated context.
+    ///
+    /// [3.1.5.2.2.1]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/a542bf19-1c86-4c80-ab3e-61449653abf6
+    fn dechunkify(
+        &mut self,
+        context: Option<u64>,
+        payload: &[u8],
+        mut decompress: Option<&mut ChunkDecompressor<'_>>,
+    ) -> DecodeResult<Option<(u64, Vec<u8>)>> {
         let mut cursor = ReadCursor::new(payload);
         let header: ironrdp_pdu::rdp::vc::ChannelPduHeader = decode_cursor(&mut cursor)?;
         let chunk = cursor.remaining();
+        let compressed = header.flags.contains(ChannelControlFlags::PACKET_COMPRESSED);
+        let flush = header.flags.contains(ChannelControlFlags::PACKET_FLUSHED);
+        let decompress_applied = (compressed || flush) && decompress.is_some();
+        let chunk = if decompress_applied {
+            let decompress = decompress.as_mut().expect("decompressor presence checked");
+            Cow::Owned(decompress(chunk, header.flags).map_err(|description| {
+                self.clear_sequence();
+                ironrdp_core::other_err!(description)
+            })?)
+        } else {
+            Cow::Borrowed(chunk)
+        };
+        let chunk = chunk.as_ref();
         let expected_length = usize::try_from(header.length)
             .map_err(|_| ironrdp_core::invalid_field_err!("length", "channel data length is too large", in: cursor))?;
         let first = header.flags.contains(ChannelControlFlags::FLAG_FIRST);
         let last = header.flags.contains(ChannelControlFlags::FLAG_LAST);
 
+        if self
+            .max_message_size
+            .is_some_and(|limit| limit < expected_length || limit < chunk.len())
+        {
+            self.clear_sequence();
+            return Err(ironrdp_core::invalid_field_err!(
+                "length",
+                "static channel message exceeds configured maximum size",
+                in: cursor
+            ));
+        }
+
         if !first && !last && self.expected_length.is_none() {
-            if !header.flags.contains(ChannelControlFlags::PACKET_COMPRESSED) && chunk.len() != expected_length {
+            if (!compressed || decompress_applied) && chunk.len() != expected_length {
                 return Err(ironrdp_core::invalid_field_err!(
                     "length",
                     "unfragmented channel data does not match its declared length",
@@ -383,7 +501,7 @@ impl ChunkProcessor {
                 ));
             }
 
-            return Ok(Some(chunk.to_vec()));
+            return Ok(context.map(|context| (context, chunk.to_vec())));
         }
 
         if first {
@@ -397,6 +515,7 @@ impl ChunkProcessor {
             }
 
             self.expected_length = Some(expected_length);
+            self.message_context = context;
         } else if self.expected_length != Some(expected_length) {
             self.clear_sequence();
             return Err(ironrdp_core::invalid_field_err!(
@@ -406,15 +525,37 @@ impl ChunkProcessor {
             ));
         }
 
-        self.chunked_pdu.extend_from_slice(chunk);
-
-        if !header.flags.contains(ChannelControlFlags::PACKET_COMPRESSED) && self.chunked_pdu.len() > expected_length {
+        let Some(received_length) = self.received_length.checked_add(chunk.len()) else {
+            self.clear_sequence();
+            return Err(ironrdp_core::invalid_field_err!(
+                "length",
+                "static channel message size overflow",
+                in: cursor
+            ));
+        };
+        if self.max_message_size.is_some_and(|limit| limit < received_length) {
+            self.clear_sequence();
+            return Err(ironrdp_core::invalid_field_err!(
+                "length",
+                "static channel message exceeds configured maximum size",
+                in: cursor
+            ));
+        }
+        if expected_length < received_length {
             self.clear_sequence();
             return Err(ironrdp_core::invalid_field_err!(
                 "length",
                 "channel fragment sequence exceeds its declared length",
                 in: cursor
             ));
+        }
+
+        self.received_length = received_length;
+        if self.message_context != context {
+            self.discard_partial_message();
+        }
+        if self.message_context.is_some() {
+            self.chunked_pdu.extend_from_slice(chunk);
         }
 
         if !last {
@@ -429,7 +570,7 @@ impl ChunkProcessor {
             ));
         };
 
-        if !header.flags.contains(ChannelControlFlags::PACKET_COMPRESSED) && self.chunked_pdu.len() != sequence_length {
+        if (!compressed || decompress_applied) && self.received_length != sequence_length {
             self.clear_sequence();
             return Err(ironrdp_core::invalid_field_err!(
                 "length",
@@ -439,12 +580,24 @@ impl ChunkProcessor {
         }
 
         self.expected_length = None;
-        Ok(Some(core::mem::take(&mut self.chunked_pdu)))
+        self.received_length = 0;
+        Ok(self
+            .message_context
+            .take()
+            .map(|context| (context, core::mem::take(&mut self.chunked_pdu))))
+    }
+
+    fn discard_partial_message(&mut self) {
+        // UNTESTED: Release capacity when discarding a sequence so it cannot pin reassembly memory.
+        // Check retained allocation, not just buffer length, when changing this reset.
+        self.chunked_pdu = Vec::new();
+        self.message_context = None;
     }
 
     fn clear_sequence(&mut self) {
-        self.chunked_pdu.clear();
+        self.discard_partial_message();
         self.expected_length = None;
+        self.received_length = 0;
     }
 
     /// Takes a single PDU and breaks it into chunks prefixed with a [`ChannelPduHeader`].
@@ -462,7 +615,6 @@ impl ChunkProcessor {
         let mut chunks = Vec::new();
 
         let total_len = encoded_pdu.filled_len();
-        let is_chunked = total_len > max_chunk_len;
         let mut chunk_start_index: usize = 0;
         let mut chunk_end_index = core::cmp::min(total_len, max_chunk_len);
         loop {
@@ -485,10 +637,12 @@ impl ChunkProcessor {
                 if last {
                     flags |= ChannelFlags::LAST;
                 }
-                if is_chunked {
-                    flags |= ChannelFlags::SHOW_PROTOCOL;
-                }
 
+                // CHANNEL_FLAG_SHOW_PROTOCOL only comes from the message, which carries it when the
+                // channel was defined with CHANNEL_OPTION_SHOW_PROTOCOL, as FreeRDP does. MS-RDPBCGR
+                // 3.1.5.2.1 asks for it on every chunked PDU, but the flag also makes the server pass
+                // the Channel PDU Header to the endpoint, and Windows then drops multi-chunk RDPDR
+                // PDUs such as printer announcements with cached configuration.
                 flags |= message.flags;
 
                 ChannelPduHeader {
@@ -566,6 +720,10 @@ pub struct StaticChannelSet {
     to_channel_key: BTreeMap<StaticChannelId, StaticChannelKey>,
     next_dynamic_key: u64,
     maximum_chunk_size: usize,
+    /// The message limit of a channel whose processor sets none.
+    max_message_size: Option<usize>,
+    #[cfg(feature = "rdpsec")]
+    rdp_security: Option<SharedSecurity>,
 }
 
 impl StaticChannelSet {
@@ -577,7 +735,40 @@ impl StaticChannelSet {
             to_channel_key: BTreeMap::new(),
             next_dynamic_key: 0,
             maximum_chunk_size: CHANNEL_CHUNK_LENGTH,
+            max_message_size: None,
+            #[cfg(feature = "rdpsec")]
+            rdp_security: None,
         }
+    }
+
+    /// Carries the connection's cipher streams to the session even when no static channels were joined.
+    #[cfg(feature = "rdpsec")]
+    #[must_use]
+    pub fn with_rdp_security(mut self, security: Option<SharedSecurity>) -> Self {
+        self.rdp_security = security;
+        self
+    }
+
+    /// Transfers the negotiated cipher streams to the active session.
+    #[cfg(feature = "rdpsec")]
+    pub fn take_rdp_security(&mut self) -> Option<SharedSecurity> {
+        self.rdp_security.take()
+    }
+
+    /// Bounds the messages of each static channel whose processor sets no limit of its own, in the channels already in
+    /// this set and those inserted later.
+    /// A message over the limit, declared or received, makes [`StaticVirtualChannel::process`] fail.
+    pub fn set_max_message_size(&mut self, max_message_size: usize) {
+        self.max_message_size = Some(max_message_size);
+        for channel in self.channels.values_mut() {
+            channel.apply_set_max_message_size(self.max_message_size);
+        }
+    }
+
+    fn new_channel<T: SvcProcessor + 'static>(&self, val: T) -> StaticVirtualChannel {
+        let mut channel = StaticVirtualChannel::new(val);
+        channel.apply_set_max_message_size(self.max_message_size);
+        channel
     }
 
     /// Inserts a [`StaticVirtualChannel`] into this [`StaticChannelSet`].
@@ -590,7 +781,7 @@ impl StaticChannelSet {
             return None;
         }
 
-        self.channels.insert(key, StaticVirtualChannel::new(val))
+        self.channels.insert(key, self.new_channel(val))
     }
 
     /// Inserts a runtime-defined static virtual channel.
@@ -605,7 +796,7 @@ impl StaticChannelSet {
         let next_dynamic_key = self.next_dynamic_key.checked_add(1)?;
         let key = StaticChannelKey::Dynamic(self.next_dynamic_key);
         self.next_dynamic_key = next_dynamic_key;
-        let replaced = self.channels.insert(key, StaticVirtualChannel::new(val));
+        let replaced = self.channels.insert(key, self.new_channel(val));
         debug_assert!(replaced.is_none());
         Some(key)
     }

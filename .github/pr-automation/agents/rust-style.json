@@ -1,0 +1,70 @@
+{
+  "id": "rust-style",
+  "model": "z-ai/glm-5.3-flash",
+  "reasoning_effort": "high",
+  "provider": {
+    "max_price": {
+      "prompt": 1.2,
+      "completion": 4,
+      "request": 0
+    },
+    "require_parameters": true,
+    "only": [
+      "baidu/fp8",
+      "baseten/fp8",
+      "cohere/nvfp4",
+      "coreweave/nvfp4",
+      "deepinfra/fp4",
+      "doubleword/fp4",
+      "friendli",
+      "hyperbolic/bf16",
+      "inceptron/fp8",
+      "inference-net/fp4",
+      "inference-net/us",
+      "inworld",
+      "kt",
+      "makora/fp4",
+      "mistral/fp8",
+      "modal/fp4",
+      "modelrun/fp4",
+      "near-ai/fp8",
+      "nebius/fp4",
+      "parasail/fp8",
+      "pareto-inference/nvfp4",
+      "particle-ai/nvfp4/us",
+      "pearl-research/fp4",
+      "reka",
+      "relace/fp4",
+      "river",
+      "sail-research/fp4",
+      "sail-research/us",
+      "together",
+      "together/us",
+      "wafer/nvfp4",
+      "wafer/us",
+      "z-ai/fp8"
+    ]
+  },
+  "prompt_file": ".github/pr-automation/prompts/rust-style.md",
+  "schema_file": ".github/pr-automation/schemas/candidate-review.json",
+  "methodology_files": [
+    ".agents/skills/rust-style-reviewer/SKILL.md",
+    ".agents/skills/rust-style/SKILL.md",
+    "STYLE.md"
+  ],
+  "allowed_roots": [
+    "pr-head"
+  ],
+  "allowed_files": [
+    "pr-automation-context.json",
+    "pr-evidence/changed-files.txt",
+    "pr-evidence/pull-request-context.json",
+    "pr-evidence/pull-request.diff"
+  ],
+  "max_turns": 50,
+  "max_tool_calls": 120,
+  "stream_idle_timeout_ms": 300000,
+  "stage_timeout_ms": 7200000,
+  "max_request_retries": 4,
+  "max_output_repair_attempts": 2
+}

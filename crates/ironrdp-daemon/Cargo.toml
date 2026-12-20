@@ -1,10 +1,10 @@
 [package]
 name = "ironrdp-daemon"
-version = "0.1.0"
-publish = false
+version = "0.2.0"
 readme = "README.md"
 description = "Reusable persistent RDP session daemon support"
 edition.workspace = true
+rust-version = "1.94"
 license.workspace = true
 homepage.workspace = true
 repository.workspace = true
@@ -12,40 +12,58 @@ authors.workspace = true
 keywords.workspace = true
 categories.workspace = true
 
+[features]
+remote-guard = ["ironrdp-client/remote-guard"]
+# Authenticate CredSSP and the gateway with the Windows SSPI instead of the sspi crate.
+native-sspi = ["ironrdp-client/native-sspi"]
+# Teams media optimization for sessions whose `ironrdp_teams` property asks for it, with the call video drawn into
+# the frames the daemon serves.
+teams = [
+    "ironrdp-client/teams-webrtc-audio",
+    "ironrdp-client/teams-webview",
+    "ironrdp-client/teams-slimcore",
+]
+
 [dependencies]
-ironrdp-client = { path = "../ironrdp-client", version = "0.1", features = ["rustls", "dvc-pipe-proxy", "rdpdr", "smartcard", "vmconnect", "gateway", "clipboard"] } # public
-ironrdp-cfg = { path = "../ironrdp-cfg", version = "0.1" }
-ironrdp-cliprdr = { path = "../ironrdp-cliprdr", version = "0.7" }
-ironrdp-cliprdr-format = { path = "../ironrdp-cliprdr-format", version = "0.2" }
-ironrdp-input = { path = "../ironrdp-input", version = "0.7" }
-ironrdp-pdu = { path = "../ironrdp-pdu", version = "0.9" }
-ironrdp-propertyset = { path = "../ironrdp-propertyset", version = "0.1" } # public
-ironrdp-rpc = { path = "../ironrdp-rpc", version = "0.1" } # public
-ironrdp-tls = { path = "../ironrdp-tls", version = "0.2" }
+ironrdp-client = { path = "../ironrdp-client", version = "0.3.0", features = ["rustls", "dvc-pipe-proxy", "rdpdr", "smartcard", "vmconnect", "gateway", "entra-auth", "clipboard", "video"] } # public
+ironrdp-cfg = { path = "../ironrdp-cfg", version = "0.5.0" }
+ironrdp-cliprdr = { path = "../ironrdp-cliprdr", version = "0.10.0" }
+ironrdp-cliprdr-format = { path = "../ironrdp-cliprdr-format", version = "0.3.1" }
+ironrdp-input = { path = "../ironrdp-input", version = "0.10.0" }
+ironrdp-pdu = { path = "../ironrdp-pdu", version = "0.12.0" }
+ironrdp-egfx = { path = "../ironrdp-egfx", version = "0.6.0" }
+ironrdp-propertyset = { path = "../ironrdp-propertyset", version = "0.1.1" } # public
+ironrdp-rpc = { path = "../ironrdp-rpc", version = "0.4.0" } # public
+ironrdp-tls = { path = "../ironrdp-tls", version = "0.3.2" }
 anyhow = "1"
-now-client = "0.1.0"
+now-client = "0.2.0" # public
 png = "0.18"
 tokio = { version = "1", features = ["rt-multi-thread", "net", "sync", "macros", "io-util", "time", "signal"] }
 tracing = "0.1"
-tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+tracing-subscriber = { version = "0.3.16", features = ["env-filter"] }
 uuid = { version = "1", features = ["v4"] }
 whoami = "2.1"
-ironrdp-rail = { version = "0.1.0", path = "../ironrdp-rail" }
+ironrdp-rail = { version = "0.4.0", path = "../ironrdp-rail" }
 sha2 = "0.10"
+# `NowClientConfig::client_capset` takes `now_proto_pdu::NowChannelCapsetMsg`, which `now-client` does not re-export.
+now-proto-pdu = "0.5"
 
 [dev-dependencies]
 ironrdp-connector = { path = "../ironrdp-connector" }
+ironrdp-graphics = { path = "../ironrdp-graphics" }
 ironrdp-session = { path = "../ironrdp-session" }
-now-proto-pdu = { version = "0.4", features = ["std"] }
 tokio = { version = "1", features = ["test-util"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
+[target.'cfg(any(target_os = "macos", target_os = "linux"))'.dependencies]
+ironrdp-rdpdr-native = { path = "../ironrdp-rdpdr-native", version = "0.10.0" }
+
 [target.'cfg(windows)'.dependencies]
 # WebAuthn redirection is Windows-only (webauthn.dll / WebAuthN* APIs).
-ironrdp-client = { path = "../ironrdp-client", version = "0.1", features = ["webauthn"] }
-ironrdp-rdpdr-native = { path = "../ironrdp-rdpdr-native", version = "0.7" }
+ironrdp-client = { path = "../ironrdp-client", version = "0.3.0", features = ["camera", "webauthn", "wslg"] }
+ironrdp-rdpdr-native = { path = "../ironrdp-rdpdr-native", version = "0.10.0" }
 
 [lints]
 workspace = true

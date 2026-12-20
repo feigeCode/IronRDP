@@ -1,6 +1,6 @@
 [package]
 name = "iron-remote-desktop"
-version = "0.7.1"
+version = "0.8.2"
 readme = "README.md"
 description = "Helper crate for building WASM modules compatible with iron-remote-desktop WebComponent"
 edition.workspace = true
@@ -29,7 +29,7 @@ console_error_panic_hook = { version = "0.1", optional = true }
 
 # Logging
 tracing = { version = "0.1", features = ["log"] }
-tracing-subscriber = { version = "0.3", features = ["time"] }
+tracing-subscriber = { version = "0.3.16", features = ["time"] }
 
 [lints]
 workspace = true

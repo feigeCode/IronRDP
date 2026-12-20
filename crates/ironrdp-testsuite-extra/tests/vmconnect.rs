@@ -1,13 +1,18 @@
 use core::time::Duration;
+use std::sync::Arc;
 
 use ironrdp::pdu::pcb::{PcbVersion, PreconnectionBlob};
+use ironrdp_connector::{ClientConnector, ConnectorErrorKind, sspi};
 use ironrdp_core::decode;
 use ironrdp_tokio::TokioFramed;
+use ironrdp_tokio::reqwest::ReqwestNetworkClient;
 use ironrdp_vmconnect::{
-    Mode, PCB_TRANSMIT_DEADLINE, encode_preconnection_blob, encode_preconnection_blob_payload,
-    preconnection_blob_payload, send_preconnection_blob,
+    Mode, PCB_TRANSMIT_DEADLINE, encode_preconnection_blob, encode_preconnection_blob_payload, pcb_sent_via_proxy,
+    preconnection_blob_payload, prepare_connector, send_preconnection_blob,
 };
 use tokio::io::AsyncReadExt as _;
+
+use crate::credssp_provider::RecordingProvider;
 
 const VM_ID: &str = "efd1efab-c750-4262-b1bb-af0f7733bdd6";
 const ENHANCED_PCB: &[u8] = &[
@@ -20,6 +25,7 @@ const ENHANCED_PCB: &[u8] = &[
     0x65, 0x00, 0x3D, 0x00, 0x31, 0x00, 0x00, 0x00,
 ];
 
+// oracle: property round-trip. Compare the decoded payload with the selected VM ID and mode.
 #[test]
 fn pcb_v2_serialization_selects_console_mode() {
     for (mode, expected) in [
@@ -30,7 +36,7 @@ fn pcb_v2_serialization_selects_console_mode() {
         let pcb: PreconnectionBlob = decode(&bytes).expect("decode");
 
         assert_eq!(pcb.version, PcbVersion::V2);
-        assert_eq!(pcb.v2_payload.as_deref(), Some(expected.as_str()));
+        assert_eq!(pcb.v2_payload.unwrap().to_native().unwrap(), expected);
     }
 }
 
@@ -43,13 +49,14 @@ fn enhanced_payload_and_wire_size_match_vmconnect() {
     assert_eq!(bytes, ENHANCED_PCB);
 }
 
+// oracle: property round-trip. Compare the decoded payload with the selected VM ID and mode.
 #[test]
 fn pcb_v2_supports_long_unicode_payloads() {
     let payload = format!("{};名字=虚拟机💻", "a".repeat(64));
     let bytes = encode_preconnection_blob_payload(payload.clone()).expect("encode");
     let pcb: PreconnectionBlob = decode(&bytes).expect("decode");
 
-    assert_eq!(pcb.v2_payload.as_deref(), Some(payload.as_str()));
+    assert_eq!(pcb.v2_payload.unwrap().to_native().unwrap(), payload);
     assert_eq!(
         usize::from(u16::from_le_bytes(bytes[16..18].try_into().unwrap())),
         payload.encode_utf16().count() + 1
@@ -122,4 +129,84 @@ fn native_credssp_binding_hash_matches_v5_v6_vector() {
         ironrdp_vmconnect::__test_binding_hash(SERVER_CLIENT_HASH_MAGIC, &nonce, &public_key).as_slice(),
         expected
     );
+}
+
+// oracle: regression authentication outcomes, VMConnect host authentication over Kerberos must be
+// reported once X.224 completes after it.
+#[tokio::test]
+async fn vmconnect_reports_kerberos_host_authentication() {
+    use tokio::io::AsyncWriteExt as _;
+
+    let mut connector = ClientConnector::new(crate::e2e::default_client_config(), "127.0.0.1:2179".parse().unwrap());
+    let (client, mut server) = tokio::io::duplex(4096);
+    let confirm = ironrdp_core::encode_vec(&ironrdp::pdu::x224::X224(
+        ironrdp::pdu::nego::ConnectionConfirm::Response {
+            flags: ironrdp::pdu::nego::ResponseFlags::empty(),
+            protocol: ironrdp::pdu::nego::SecurityProtocol::HYBRID,
+        },
+    ))
+    .unwrap();
+    server.write_all(&confirm).await.unwrap();
+
+    let mut framed = TokioFramed::new(client);
+    ironrdp_vmconnect::__test_finish_front(&mut framed, &mut connector, true)
+        .await
+        .unwrap();
+
+    assert!(connector.__test_kerberos_authenticated());
+}
+
+// oracle: mutant VMConnect bypassing the configured provider and failing on transport I/O instead.
+#[tokio::test]
+async fn vmconnect_authenticates_with_the_connectors_security_provider() {
+    let provider = Arc::new(RecordingProvider::default());
+    let mut connector = ClientConnector::new(crate::e2e::default_client_config(), "127.0.0.1:2179".parse().unwrap())
+        .with_credssp_security_provider(Arc::<RecordingProvider>::clone(&provider));
+    // The peer is gone, so an exchange that bypassed the provider would fail its first write instead of waiting.
+    let (client, _) = tokio::io::duplex(4096);
+    let mut framed = TokioFramed::new(client);
+
+    let result = ironrdp_vmconnect::connect_front(
+        pcb_sent_via_proxy(),
+        &mut framed,
+        &mut connector,
+        &mut ReqwestNetworkClient::new(),
+        "server.example.com".to_owned().into(),
+        &[0x42; 32],
+        None,
+    )
+    .await;
+
+    let Err(error) = result else {
+        panic!("the provider stops the exchange");
+    };
+    assert!(matches!(
+        error.kind(),
+        ConnectorErrorKind::Credssp(source) if source.error_type == sspi::ErrorKind::InternalError
+    ));
+    assert!(provider.initialize_thread().is_some());
+}
+
+// Pre-X.224 CredSSP runs ordinary NLA, which would delegate the password before either
+// mode could be negotiated, so a connector requiring one must be refused up front.
+#[test]
+fn vmconnect_refuses_connectors_that_withhold_credentials() {
+    let connector = || ClientConnector::new(crate::e2e::default_client_config(), "127.0.0.1:3389".parse().unwrap());
+
+    prepare_connector(&connector()).expect("an ordinary NLA connector is accepted");
+
+    let error = prepare_connector(&connector().with_restricted_admin().unwrap())
+        .expect_err("Restricted Admin Mode must be refused");
+    assert!(error.to_string().contains("Restricted Admin Mode"), "{error}");
+
+    #[cfg(feature = "remote-guard")]
+    {
+        let error = prepare_connector(
+            &connector()
+                .with_remote_guard(ironrdp_dvc::DrdynvcClient::new())
+                .unwrap(),
+        )
+        .expect_err("Remote Credential Guard must be refused");
+        assert!(error.to_string().contains("Remote Credential Guard"), "{error}");
+    }
 }

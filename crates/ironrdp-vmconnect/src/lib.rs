@@ -14,9 +14,10 @@
 use core::time::Duration;
 
 use ironrdp_async::{
-    Framed, FramedRead, FramedWrite, NetworkClient, Upgraded, connect_begin, mark_as_upgraded, perform_credssp,
+    Framed, FramedRead, FramedWrite, NetworkClient, Upgraded, connect_begin, mark_as_upgraded,
+    perform_credssp_with_context,
 };
-use ironrdp_connector::credssp::{CredsspSequence, KerberosConfig};
+use ironrdp_connector::credssp::{CredsspAuth, CredsspSequence, KerberosConfig};
 use ironrdp_connector::{
     ClientConnector, ClientConnectorState, ConnectorError, ConnectorErrorExt as _, ConnectorResult, Credentials,
     ServerName, State as _, custom_err, reason_err,
@@ -37,6 +38,19 @@ mod native_credssp;
 #[doc(hidden)]
 pub fn __test_binding_hash(magic: &[u8], nonce: &[u8; 32], public_key: &[u8]) -> Vec<u8> {
     native_credssp::binding_hash(magic, nonce, public_key)
+}
+
+#[cfg(feature = "__test")]
+#[doc(hidden)]
+pub async fn __test_finish_front<S>(
+    framed: &mut Framed<S>,
+    connector: &mut ClientConnector,
+    kerberos_authenticated: bool,
+) -> ConnectorResult<Upgraded>
+where
+    S: FramedRead + FramedWrite,
+{
+    finish_front(framed, connector, &mut WriteBuf::new(), kerberos_authenticated).await
 }
 
 /// TCP port a Hyper-V VM console listens on.
@@ -113,7 +127,7 @@ pub fn encode_preconnection_blob_payload(payload: String) -> ConnectorResult<Vec
     encode_vec(&PreconnectionBlob {
         id: 0,
         version: PcbVersion::V2,
-        v2_payload: Some(payload),
+        v2_payload: Some(payload.into()),
     })
     .map_err(ConnectorError::encode)
 }
@@ -167,17 +181,32 @@ where
     debug!("Begin CredSSP (before X.224)");
 
     let mut buf = WriteBuf::new();
-    let (sequence, ts_request) = CredsspSequence::init(
-        connector.config.credentials.clone(),
-        connector.config.domain.as_deref(),
-        PRE_X224_CREDSSP_PROTOCOL,
-        server_name,
-        server_public_key.to_owned(),
-        kerberos_config,
-    )?;
-    perform_credssp(framed, network_client, &mut buf, sequence, ts_request).await?;
+    let credentials = connector.config.credentials.clone();
+    let domain = connector.config.domain.as_deref();
+    let auth = kerberos_config.map_or(CredsspAuth::Ntlm, |config| CredsspAuth::Negotiate(Some(config)));
+    let server_public_key = server_public_key.to_owned();
+    let (sequence, ts_request) = match connector.credssp_security_provider() {
+        Some(provider) => CredsspSequence::init_with_provider(
+            credentials,
+            domain,
+            PRE_X224_CREDSSP_PROTOCOL,
+            server_name,
+            server_public_key,
+            auth,
+            provider,
+        )?,
+        None => CredsspSequence::init(
+            credentials,
+            domain,
+            PRE_X224_CREDSSP_PROTOCOL,
+            server_name,
+            server_public_key,
+            auth,
+        )?,
+    };
+    let sequence = perform_credssp_with_context(framed, network_client, &mut buf, sequence, ts_request).await?;
 
-    finish_front(framed, connector, &mut buf).await
+    finish_front(framed, connector, &mut buf, sequence.kerberos_authenticated()).await
 }
 
 /// After TLS, authenticate the Hyper-V host with the caller's current Windows logon token, then
@@ -200,16 +229,17 @@ where
     prepare_connector(connector)?;
 
     debug!("Begin native CredSSP with current Windows credentials");
-    native_credssp::perform(framed, server_name, server_public_key).await?;
+    let kerberos_authenticated = native_credssp::perform(framed, server_name, server_public_key).await?;
 
     let mut buf = WriteBuf::new();
-    finish_front(framed, connector, &mut buf).await
+    finish_front(framed, connector, &mut buf, kerberos_authenticated).await
 }
 
 async fn finish_front<S>(
     framed: &mut Framed<S>,
     connector: &mut ClientConnector,
     buf: &mut WriteBuf,
+    kerberos_authenticated: bool,
 ) -> ConnectorResult<Upgraded>
 where
     S: FramedRead + FramedWrite,
@@ -235,7 +265,7 @@ where
     ensure_selected_credssp(&connector.state)?;
 
     let upgraded = mark_as_upgraded(should_upgrade, connector);
-    connector.mark_credssp_as_done();
+    connector.mark_credssp_as_done_with_kerberos(kerberos_authenticated);
     Ok(upgraded)
 }
 
@@ -253,6 +283,20 @@ pub fn prepare_connector(connector: &ClientConnector) -> ConnectorResult<()> {
     }
     if !connector.config.enable_credssp {
         return Err(reason_err!("vmconnect", "vmconnect requires CredSSP"));
+    }
+    // Pre-X.224 CredSSP runs ordinary NLA and would delegate reusable credentials before
+    // the connector could negotiate either mode.
+    if connector.restricted_admin_enabled() {
+        return Err(reason_err!(
+            "vmconnect",
+            "vmconnect does not support Restricted Admin Mode"
+        ));
+    }
+    if connector.remote_guard_enabled() {
+        return Err(reason_err!(
+            "vmconnect",
+            "vmconnect does not support Remote Credential Guard"
+        ));
     }
     Ok(())
 }

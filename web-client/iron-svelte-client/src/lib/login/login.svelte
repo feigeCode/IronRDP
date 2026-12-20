@@ -4,8 +4,8 @@
     import type { Session } from '../../models/session';
     import {
         preConnectionBlob,
+        credentialsCallback,
         displayControl,
-        kdcProxyUrl,
         vmConnect,
         init,
         type VmConnectMode,
@@ -15,7 +15,7 @@
     import { onMount } from 'svelte';
 
     let username = 'Administrator';
-    let password = 'DevoLabs123!';
+    let password = '';
     let gatewayAddress = 'ws://localhost:7171/jet/rdp';
     let hostname = '10.10.0.3:3389';
     let domain = '';
@@ -117,11 +117,9 @@
 
         const configBuilder = userInteraction
             .configBuilder()
-            .withUsername(username)
-            .withPassword(password)
+            .withExtension(credentialsCallback(() => ({ username, password, domain, kdcProxyUrl: kdc_proxy_url })))
             .withDestination(hostname)
             .withProxyAddress(gatewayAddress)
-            .withServerDomain(domain)
             .withAuthToken(authtoken)
             .withDesktopSize(desktopSize)
             .withExtension(displayControl(true));
@@ -132,10 +130,6 @@
 
         if (vmconnectId !== '') {
             configBuilder.withExtension(vmConnect(vmconnectId, vmconnectMode));
-        }
-
-        if (kdc_proxy_url !== '') {
-            configBuilder.withExtension(kdcProxyUrl(kdc_proxy_url));
         }
 
         const config = configBuilder.build();

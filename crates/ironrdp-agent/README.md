@@ -42,10 +42,36 @@ Optionally pass `--server rdp.example.test` to verify the active destination bef
 The existing `ironrdp-agent disconnect` command remains an alias.
 Both disconnect commands wait for the session to end while leaving the daemon running.
 
+To read what the server reported about the session:
+
+```powershell
+ironrdp-agent session info
+ironrdp-agent session info --format json
+```
+
+It reports the remote session ID, whether the logon completed, the network characteristics the server measured, its monitor layout and the last logon error, warning or status.
+A fact the server has not sent is left out, or `null` in JSON, and all of them are cleared when the server redirects the connection or a resize falls back to a new connection.
+The logon reads as not completed until the server's logon notification arrives.
+A logon that is still continuing, or that has failed, is reported as the logon error or status instead.
+With one reply to print, `--format ndjson` prints the same single JSON line as `--format json`.
+
+A disconnect leaves the user's session running on the host.
+To end it, log the user off instead:
+
+```powershell
+ironrdp-agent session logoff
+```
+
+RDP has no message that asks the host to log the user off, so `session logoff` (alias `logoff`) asks Devolutions Agent (the NOW agent) running inside the remote session to sign out.
+It fails without touching the session when the host does not run Devolutions Agent.
+The command waits up to `--timeout-secs` (default 60) for the host to end the session.
+It succeeds only when the host ends the session with a logoff reason; a session that ends for another reason is an error, because the user's session may still be running.
+An application with unsaved work can hold the sign-out until someone answers it on the remote desktop.
+
 Use `daemon start` to launch it without connecting, or `daemon start --foreground` to keep its logs in your terminal.
 The old `daemon-start` command remains a foreground alias.
 `daemon list` reports the default daemon if running; custom `--endpoint` values are not discoverable and can be queried with `daemon status --endpoint NAME`.
-An already-running daemon retains its startup settings: stop it before changing `--overlay`, `--rdpdr-drive`, `--smartcard`, or `--skip-certificate-check`.
+An already-running daemon retains its startup settings: stop it before changing `--overlay`, `--rdpdr-drive`, `--rdpdr-download-dir`, `--smartcard`, or `--skip-certificate-check`.
 If another daemon wins a concurrent startup, this launch fails rather than adopting unverified settings; inspect `daemon status` before retrying.
 Use `connect --no-auto-start` to require an existing daemon.
 An explicit `--endpoint NAME` requires `connect --auto-start` to start its own daemon; `--backend active-x` never starts one.
@@ -53,18 +79,77 @@ Background daemon logs are written to `%LOCALAPPDATA%\ironrdp-agent\daemon.log` 
 The operational log is truncated as it reaches 2 MiB, including while the daemon is running.
 Passwords supplied to `connect` travel through IPC rather than child process arguments; the background daemon does not inherit the standard RDP and RD Gateway password environment variables.
 
+## Personal Microsoft accounts
+
+To sign in to a Windows PC with a personal Microsoft account, pass `MicrosoftAccount` as the domain and the full email address as the username.
+With `RDP_PASSWORD` set for the client process, run
+
+```sh
+ironrdp-agent connect --server pc.example.test --domain MicrosoftAccount --username person@example.com
+```
+
+Without an explicit domain, the client interprets the email address as a user principal name (UPN).
+The prebuilt `ironrdp-agent-v0.1.0` binaries reject the example above with `invalid username` before Windows checks the password.
+Use a build with `sspi` 0.22 or later, which [accepts `@` in down-level account names][sspi-microsoft-account].
+
+[sspi-microsoft-account]: https://github.com/Devolutions/sspi-rs/pull/719
+
+## Experimental Remote Credential Guard
+
+Build with `--features remote-guard`.
+Set `RDP_USERNAME` and `RDP_PASSWORD` in the calling process, then use a dedicated daemon endpoint:
+
+```powershell
+$endpoint = '\\.\pipe\ironrdp-agent-rcg-test'
+ironrdp-agent --endpoint $endpoint connect --auto-start --no-prompt --server rdp.example.test --remote-guard
+ironrdp-agent --endpoint $endpoint status
+ironrdp-agent --endpoint $endpoint daemon stop
+```
+
+`--remote-guard` requires Kerberos for the initial logon, retains the authenticated context for MS-RDPEAR, and never falls back to password delegation or initial NTLM authentication.
+The value mirrors CredSSP package selection: `negotiate` (the default) redirects both Kerberos and outbound NTLMv2 and the remote side picks per connection, while `kerberos` and `ntlm` restrict redirection to one package.
+The equivalent property is `ironrdp_remote_guard:i:0|1|2|3` or `ironrdp_remote_guard:s:disabled|negotiate|ntlm|kerberos`.
+Named flags override file and `--prop` values, but the daemon overlay still wins.
+An unsupported build or invalid policy fails explicitly.
+
+RCG requires strict TLS validation, a Kerberos-capable account, and a reachable KDC discovered through DNS or configured through `kdcproxyurl`/`kdcproxyname`.
+DNS discovery requires a DNS account realm, not a NetBIOS domain; use a UPN or an unqualified username with `--domain AD.EXAMPLE.TEST`.
+To retain a SAM/NetBIOS identity, supply the KDC explicitly, for example `--prop kdcproxyurl:s:tcp://dc.ad.example.test:88`.
+It does not support named-pipe RDP, RDCleanPath, VMConnect, or automatic reconnection.
+Do not use `--skip-certificate-check`; pin a verified certificate if its issuer is not trusted.
+Initial RCG logon and fresh-logon NTLMv2 redirection have been verified under strict TLS; outbound Kerberos service-ticket redirection remains unverified against a live target.
+See the [connector limitations][rcg-build].
+
+[rcg-build]: ../ironrdp-connector/README.md#experimental-remote-credential-guard
+
 ## ActiveX backend
 
 On Windows, an ActiveX host can expose its session through the same local RPC protocol. Start the
 host with `IRONRDP_ACTIVEX_RPC=1`, then use `--backend active-x` for agent operations. The agent
 uses the per-user `ironrdp-activex` endpoint by default and never attempts to start an ActiveX host.
 Use `--endpoint` when the host selected `IRONRDP_ACTIVEX_RPC_ENDPOINT`.
-The RAIL audit commands and terminal `attach` require the daemon backend.
+The RAIL audit commands, `wait-frame` and terminal `attach` require the daemon backend.
 
 `connect` accepts `RDP_HOSTNAME`, `RDP_USERNAME`, and `RDP_PASSWORD` as defaults for its named
 connection flags. Explicit flags override those process-local values. The native MSTSC bridge uses
 these only when it is explicitly enabled; `RDP_AUTOLOGON` is active only when its value is exactly
 `1`, and requires nonempty username and password values.
+
+## Download directory
+
+Start the daemon with `ironrdp-agent daemon start --rdpdr-download-dir /absolute/download/folder` to expose one existing directory as the download-only RDPDR device `DL`.
+On Windows, supply an absolute drive-letter path without reparse points; UNC and verbatim paths are not supported.
+Use a dedicated directory and files that untrusted local processes cannot modify or hard-link.
+The option does not expose existing files for reading or modification.
+The daemon pins the directory at startup, even if its path is later replaced.
+The server must support exclusive flat-file creation, writes, flush, non-replacing rename, and close.
+Rename commits a completed download; close or disconnect attempts to remove unpublished files, while completed downloads remain.
+Cleanup failures are logged and retried before a new file, channel reset, or reconnect; those operations fail until cleanup succeeds.
+Process termination can leave incomplete files.
+Writes are limited to 1 MiB per request and files to 1 GiB.
+This option neither mounts a remote drive nor enables browser uploads.
+On Windows, it cannot be combined at startup with unrestricted drive or smartcard redirection.
+Connections using it also reject other drive, smartcard, printer, or port redirection.
 
 ## Windows filesystem redirection
 
@@ -135,12 +220,38 @@ Set `N` to the latest sequence observed; `rail wait --after-sequence N --timeout
 If an accepted local launch fails before it is sent, the event stream reports `execute_failed` with a stable reason and no working-directory or argument data.
 Use `rail --format json` for one deterministic document or `rail --format ndjson` for one event per line.
 The agent advertises no local RAIL shell-integration flags because it does not implement move/size, taskbar, cloak, z-order, or display-power behavior.
+Closing the last application window does not automatically disconnect this headless client; use `disconnect` explicitly.
 
 ## Bounded Unicode input
 
 `type-unicode --text TEXT` sends at most 96 Unicode characters in ordered FastPath input events.
 The daemon reserves all queue slots before changing keyboard state, so queue backpressure sends none of a rejected request.
 The ActiveX backend explicitly rejects this bulk input operation.
+
+## Waiting for a frame
+
+`status` reports the number of the most recent frame as `frame: N`, counted from 1 within the session.
+`wait-frame --after-frame N` returns once a frame with a greater number arrives, without polling, and prints the same report as `status`:
+
+```powershell
+ironrdp-agent status                                          # frame: 12
+ironrdp-agent mouse-button --button left --pressed true
+ironrdp-agent wait-frame --after-frame 12 --timeout-ms 5000   # frame: 13
+```
+
+Read the number before the action whose result you are waiting for.
+A frame the action produces can arrive before the next command runs, and it still satisfies the wait because its number is greater.
+Each report carries the new number for the next wait, and `--after-frame 0` waits for the first frame of a session.
+The command fails when the session ends or the timeout elapses first, so success always means a newer frame arrived.
+The ActiveX backend reports no frame number and rejects `wait-frame`.
+
+## Waiting for the session to end
+
+A supervisor that expects its RDP client to run as long as the session, as WSLg's WSLGd does, launches `connect --wait`.
+It returns only when the session ends, with success for a graceful end and an error when it fails.
+When the daemon already has an active session to the same server and port, `--wait` waits on that session instead of refusing the request, so restarting the command does not drop the session.
+A request that names no server, or a VMConnect request, never matches an active session.
+`--wait` follows the session it started or found: if that session ends and another one takes its place before the next status check, `--wait` fails instead of reporting the other session.
 
 ## Terminal screenshots
 
@@ -201,6 +312,20 @@ The basic console accepts Hyper-V's private frame-buffer DVC and copies the host
 Omit `--vmconnect-basic` for Enhanced Session mode.
 Omit `--vmconnect-current-user` and supply host credentials when integrated authentication is not appropriate.
 
+## Hyper-V sockets
+
+On Windows, the daemon can connect over a Hyper-V socket to an RDP server listening on `AF_VSOCK` inside a local VM, such as the WSLg server in the WSL VM.
+`--server` is the VM ID and `--hvsocket-service-id` the service inside it, as in `msrdc /v:{VMId} /hvsocketserviceid:{ServiceId}`.
+The service ID of vsock port `N` is `N` as eight hex digits followed by `-FACB-11E6-BD58-64006A7986D3`.
+The connection uses standard RDP security with no encryption (`PROTOCOL_RDP` / `ENCRYPTION_LEVEL_NONE`) and needs no username or password.
+
+```powershell
+$vmId = wsl.exe -e wslinfo --vm-id -n
+ironrdp-agent connect --no-prompt --server $vmId --hvsocket-service-id 00000001-FACB-11E6-BD58-64006A7986D3
+```
+
+The same settings in a `.rdp` file are `hvsocketenabled:i:1`, `hvsocketserviceid:s:{ServiceId}`, and `full address:s:{VMId}`.
+
 ## Windows Sandbox
 
 On Windows with the Windows Sandbox feature enabled, the agent can create and attach to a sandbox over the product's default **named-pipe** transport (`\\.\pipe\{VMId}`).
@@ -220,7 +345,7 @@ ironrdp-agent screenshot sandbox.png
 ironrdp-agent sandbox stop <sandbox-id>
 ```
 
-The agent speaks `sandboxserver.SandboxCore` in-process over the per-user named pipe (`\\.\pipe\wsandbox\<md5(user SID)>`) — no .NET helper is required.
+The agent speaks `sandboxserver.SandboxCore` in-process over the per-user named pipe (`\\.\pipe\wsandbox\<md5(TokenUser)>-<md5(TokenOwner)>` on newer `MicrosoftWindows.WindowsSandbox` builds such as `0.8.114.0`, falling back to the legacy `\\.\pipe\wsandbox\<md5(TokenUser)>` layout) — no .NET helper is required.
 WindowsSandboxServer must already be running; opening the Sandbox UI or invoking `wsb` starts it.
 On retail builds that permit one active sandbox, stop that initial sandbox before using `sandbox start`; the agent reports server policy errors rather than bypassing them.
 `sandbox start` accepts `--id <GUID>` and `--config <FILE>`, reads the same configuration XML accepted by `wsb start --config`, and prints the created sandbox Id.
@@ -233,6 +358,12 @@ ironrdp-agent connect --sandbox-pipe \\.\pipe\{VMId} -u WDAGUtilityAccount -p <p
 
 NamedPipe remains the default Windows Sandbox transport.
 Use VMConnect for Hyper-V VMs rather than replacing the Sandbox recipe.
+
+## WSLg shared memory
+
+`--wslg-shared-memory-path WSL\{VMId}\wslg` names the object directory of WSLg's shared memory sections, as `msrdc /wslgsharedmemorypath:` does.
+WSLg's compositor then draws each Linux window into a shared memory buffer, and the agent maps it and presents the window the way it presents an Enhanced RemoteApp window surface.
+When the system distro mounts shared memory, the compositor waits for this channel before it shows any window, so a WSLg session needs the flag.
 
 ## Prebuilt binaries
 
@@ -269,6 +400,11 @@ wins). When the overlay carries a secret (password/token), `Request::Status` rep
 `credentials_loaded`, so a caller should check the status first to learn whether it still needs to
 supply a password.
 
+## Client add-ins
+
+`--plugin NAME` loads a dynamic virtual channel plugin by the name mstsc uses for `/plugin:NAME`: the `Name` value of the `Software\Microsoft\Terminal Server Client\Default\OptionalAddIns\NAME` registry key, for the current user first and then for the machine.
+WSL registers WSLg's start-menu plugin as `WSLDVC_PACKAGE`.
+
 ## Property overrides
 
 `connect` and `daemon start` both accept repeatable `--prop KEY:TYPE:VALUE` flags using the same grammar as a `.rdp` file line (`TYPE` is `i` for integer or `s` for string).
@@ -296,11 +432,12 @@ Two logging concerns are kept separate:
 
 ## NOW remote execution
 
-After an RDP session connects, the daemon injects a per-session `Devolutions::Now::Agent` DVC
-endpoint. The endpoint is local to the daemon and is not shared between RDP sessions. NOW protocol
-framing, negotiation, heartbeats, capability gates, and command PDU handling are owned by the
-`now-client` dependency; `ironrdp-daemon` owns only the endpoint/reconnect boundary and durable operation
-state.
+After an RDP session connects, the daemon injects a per-session `Devolutions::Now::Agent` DVC endpoint.
+The endpoint is local to the daemon and is not shared between RDP sessions.
+The daemon negotiates NOW in the background as soon as the remote host opens the channel, and again after each closure, because the host abandons a channel whose client stays silent.
+It requests no heartbeat, because hosts that stay busy send none and `now-client` would close the healthy channel.
+NOW protocol framing, capability gates, and command PDU handling are owned by the `now-client` dependency.
+`ironrdp-daemon` owns the endpoint, the background negotiation, the reconnect boundary, and durable operation state.
 
 Use the supported commands below after `connect`:
 
@@ -313,26 +450,29 @@ ironrdp-agent now exec process cmd.exe --parameters "/c echo hello"
 ironrdp-agent now exec batch "echo hello"
 ```
 
-`now run` is deliberately untracked and reports only local submission. Process, Batch, PowerShell,
-and pwsh commands are daemon-tracked unless `--detached` is supplied. Tracked raw stdout and stderr
-chunks are streamed without line buffering; a terminal nonzero exit code is returned by the CLI
-(1–255 directly, wider values as 255). `now cancel`, `now stdin`, `now attach`, `now list`, and
-`now status` operate on daemon-owned operation IDs. Initial stdin comes from `--stdin FILE` (or
-`-`); live stdin is bounded to 1 MiB per request. Use `--operation-id-file FILE` to persist an
-operation ID immediately after local submission for a later attach, cancellation, or stdin call.
+`now run` is deliberately untracked and reports only local submission.
+The Windows host opens its target as a file or URI without parsing command-line arguments; use `now exec process --parameters` for those.
+Process, Batch, PowerShell, and pwsh commands are daemon-tracked unless `--detached` is supplied.
+Tracked stdout and stderr chunks stream without line buffering; the CLI returns a terminal nonzero exit code directly for 1–255, or as 255 for wider values.
+`now cancel`, `now stdin`, `now attach`, `now list`, and `now status` operate on daemon-owned operation IDs.
+Initial stdin comes from `--stdin FILE` (or `-`) and must fit in one 16 MiB IPC message; live stdin is bounded to 1 MiB per request.
+Use `--operation-id-file FILE` to persist an operation ID immediately after local submission for a later attach, cancellation, or stdin call.
 
-PowerShell and pwsh use `-NoProfile` and `-NonInteractive` by default. `--profile` and
-`--interactive` are explicit opt-outs. The agent retains at most 8 MiB of output per operation, 32
-terminal records, and 32 MiB across retained records. `now attach --after-sequence N` replays
-bounded output then follows a running operation. Live attachments are bounded and disconnect when
-they cannot keep up; attach again with the last sequence number to resume from retained output. Use
-`now --format human|json|ndjson` for raw human streaming, a JSON result, or JSON event lines; JSON
-represents output bytes as arrays and is bounded to 8,192 events and 2 MiB of output. Use NDJSON
-for unbounded streaming.
+When the host advertises Unicode-console support, `exec process` requests UTF-8 I/O: the host converts between UTF-8 and the process code page, so this is not a binary pipe.
+Batch, PowerShell, and pwsh instead request a Unicode console with raw I/O.
 
-The local DVC endpoint is connected only on a NOW request. Its first readiness deadline is 30
-seconds; a replacement after a worker/transport failure has a 10-second deadline. No Shell command,
-IPC request, capability, or execution mapping is exposed, even when a remote peer supports Shell.
+PowerShell and pwsh use `-NoProfile` and `-NonInteractive` by default.
+`--profile` and `--interactive` are explicit opt-outs.
+The agent retains at most 8 MiB of output per operation, 32 terminal records, and 32 MiB across retained records.
+`now attach --after-sequence N` replays bounded output then follows a running operation.
+Live attachments are bounded and disconnect when they cannot keep up; attach again with the last sequence number to resume from retained output.
+A session serves at most eight live attachments, counting the submitting command's own stream, and refuses another until one ends.
+Use `now --format human|json|ndjson` for raw human streaming, a JSON result, or JSON event lines; JSON represents output bytes as arrays and is bounded to 8,192 events and 2 MiB of output.
+Use NDJSON for unbounded streaming.
+
+When no live NOW client exists, a request waits up to 30 seconds for a negotiated channel before the first successful connection, and up to 10 seconds afterwards.
+The same bound covers a stalled handshake, which is reported as unavailable.
+No Shell command, IPC request, capability, or execution mapping is exposed, even when a remote peer supports Shell.
 
 ## Localhost RDP workflow
 

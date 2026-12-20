@@ -14,6 +14,12 @@ internal static class ConnectionHelpers
     {
         connector.WithDynamicChannelDisplayControl();
 
+        var directDvc = config.DirectDvc;
+        if (directDvc != null)
+        {
+            connector.WithDynamicChannelDirect(directDvc);
+        }
+
         var dvcPipeProxy = config.DvcPipeProxy;
         if (dvcPipeProxy != null)
         {
@@ -36,7 +42,11 @@ internal static class ConnectionHelpers
         WriteBuf writeBuf,
         Framed<T> framed,
         byte[] serverpubkey,
-        uint? selectedProtocol = null) where T : Stream
+        uint? selectedProtocol = null,
+        CancellationToken cancellationToken = default,
+        CredsspPackage package = CredsspPackage.Ntlm,
+        KerberosConfig? kerberosConfig = null,
+        HttpClient? kdcProxyClient = null) where T : Stream
     {
         // Extract hostname from "hostname:port" format if needed
         // CredSSP needs just the hostname for the service principal name (TERMSRV/hostname)
@@ -47,23 +57,28 @@ internal static class ConnectionHelpers
             hostname = serverName.Substring(0, colonIndex);
         }
 
-        var credsspSequenceInitResult = selectedProtocol is uint protocol
-            ? CredsspSequence.InitWithProtocol(connector, hostname, serverpubkey, protocol, null)
-            : CredsspSequence.Init(connector, hostname, serverpubkey, null);
-        var credsspSequence = credsspSequenceInitResult.GetCredsspSequence();
-        var tsRequest = credsspSequenceInitResult.GetTsRequest();
-        var tcpClient = new TcpClient();
+        using var init = selectedProtocol is uint protocol
+            ? CredsspSequence.InitWithProtocol(connector, hostname, serverpubkey, protocol, package, kerberosConfig)
+            : CredsspSequence.Init(connector, hostname, serverpubkey, package, kerberosConfig);
+        using var credsspSequence = init.GetCredsspSequence();
+        var tsRequest = init.GetTsRequest();
 
         while (true)
         {
-            var generator = credsspSequence.ProcessTsRequest(tsRequest);
-            var clientState = await Connection.ResolveGenerator(generator, tcpClient);
+            ClientState clientState;
+            // UNTESTED: the Windows SSPI authenticates inside ProcessTsRequest and may wait for a KDC or a smart card, so
+            // it runs on the thread pool; calling it directly would block the caller's synchronization context.
+            using (var generator = await Task.Run(() => credsspSequence.ProcessTsRequest(tsRequest), cancellationToken))
+            {
+                clientState = await Connection.ResolveGenerator(generator, cancellationToken, kdcProxyClient);
+            }
+
             writeBuf.Clear();
             var written = credsspSequence.HandleProcessResult(clientState, writeBuf);
 
-            if (written.GetSize().IsSome())
+            if (written.Size.IsSome())
             {
-                var actualSize = (int)written.GetSize().Get();
+                var actualSize = (int)written.Size.Get();
                 var response = new byte[actualSize];
                 writeBuf.ReadIntoBuf(response);
                 await framed.Write(response);
@@ -75,7 +90,7 @@ internal static class ConnectionHelpers
                 break;
             }
 
-            var pdu = await framed.ReadByHint(pduHint);
+            var pdu = await framed.ReadByHint(pduHint, cancellationToken);
             var decoded = credsspSequence.DecodeServerMessage(pdu);
 
             // Don't remove, DecodeServerMessage is generated, and it can return null
@@ -96,25 +111,39 @@ internal static class ConnectionHelpers
         string serverName,
         ClientConnector connector,
         byte[] serverPubKey,
-        Framed<T> framedSsl) where T : Stream
+        Framed<T> framedSsl,
+        CancellationToken cancellationToken = default,
+        CredsspPackage package = CredsspPackage.Ntlm,
+        KerberosConfig? kerberosConfig = null,
+        HttpClient? kdcProxyClient = null) where T : Stream
     {
         var writeBuf = WriteBuf.New();
 
         if (connector.ShouldPerformCredssp())
         {
-            await PerformCredsspSteps(connector, serverName, writeBuf, framedSsl, serverPubKey);
+            await PerformCredsspSteps(connector, serverName, writeBuf, framedSsl, serverPubKey,
+                cancellationToken: cancellationToken, package: package, kerberosConfig: kerberosConfig,
+                kdcProxyClient: kdcProxyClient);
         }
 
-        while (!connector.GetDynState().IsTerminal())
+        while (!connector.DynState.IsTerminal())
         {
-            await Connection.SingleSequenceStep(connector, writeBuf, framedSsl);
+            await Connection.SingleSequenceStep(connector, writeBuf, framedSsl, cancellationToken);
         }
 
         ClientConnectorState state = connector.ConsumeAndCastToClientConnectorState();
 
-        if (state.GetEnumType() == ClientConnectorStateType.Connected)
+        if (state.EnumType == ClientConnectorStateType.Connected)
         {
             return state.GetConnectedResult();
+        }
+        else if (state.EnumType == ClientConnectorStateType.Redirected)
+        {
+            // The redirecting server waits for the client to close this connection (MS-RDPBCGR 3.2.5.13.1).
+            // The connection sequence owns the framed stream alone: no session reader or writer exists yet.
+            var (stream, _) = framedSsl.GetInner();
+            stream.Dispose();
+            throw new ServerRedirectionException(state.GetRedirectedResult());
         }
         else
         {

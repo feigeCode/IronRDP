@@ -6,6 +6,77 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 
+## [[0.10.0](https://github.com/Devolutions/IronRDP/compare/ironrdp-cliprdr-native-v0.9.1...ironrdp-cliprdr-native-v0.10.0)] - 2026-12-18
+
+### <!-- 1 -->Features
+
+- `MacClipboard` gains `offer_files`, `clear_file_offer` and `publish_files`, so an embedder running its own pasteboard loop can offer files lazily ([#2863](https://github.com/Devolutions/IronRDP/issues/2863)) ([e0252dcb80](https://github.com/Devolutions/IronRDP/commit/e0252dcb806685bacfc641fb314ffc9eddf66d2f))
+
+### <!-- 4 -->Bug Fixes
+
+- The Windows clipboard destroys its hidden monitor window when it is released, instead of leaking a USER object on each reconnect ([#2741](https://github.com/Devolutions/IronRDP/issues/2741)) ([fa1b049acb](https://github.com/Devolutions/IronRDP/commit/fa1b049acb4cdc7192660fcb8fbb5d76830e1410))
+
+### <!-- 7 -->Build
+
+- [**breaking**] Update `ironrdp-cliprdr` public dependency to 0.10
+
+
+
+## [[0.9.1](https://github.com/Devolutions/IronRDP/compare/ironrdp-cliprdr-native-v0.9.0...ironrdp-cliprdr-native-v0.9.1)] - 2026-12-11
+
+### <!-- 1 -->Features
+
+- Add `MacClipboard`, a macOS backend that exchanges text, images and files in both directions through `NSPasteboard` ([#2408](https://github.com/Devolutions/IronRDP/issues/2408)) ([6217a99ae1](https://github.com/Devolutions/IronRDP/commit/6217a99ae1136d0037ee01c53a535bd7e52efb1e))
+
+- Add `WinClipboard::set_announce_while_active`, which makes the Windows backend announce local clipboard changes even while one of its windows is active, as RemoteApp sessions need ([#2596](https://github.com/Devolutions/IronRDP/issues/2596)) ([9d756d74d5](https://github.com/Devolutions/IronRDP/commit/9d756d74d52165dcf8b597dd3271d2b4f49d9a71))
+
+### <!-- 4 -->Bug Fixes
+
+- The Windows backend no longer offers the `CF_DIBV5` that Windows synthesizes from a `CF_DIB`, a conversion that corrupts `BI_BITFIELDS` pixels ([#2267](https://github.com/Devolutions/IronRDP/issues/2267)) ([3f9a1149b3](https://github.com/Devolutions/IronRDP/commit/3f9a1149b3f4d5d288106d1f8c502b5f4215276b))
+
+- The Windows backend answers a deferred FormatDataRequest with an error when a newer event displaces it, instead of leaving it unanswered ([#2267](https://github.com/Devolutions/IronRDP/issues/2267)) ([3f9a1149b3](https://github.com/Devolutions/IronRDP/commit/3f9a1149b3f4d5d288106d1f8c502b5f4215276b))
+
+- The Windows backend reports clipboard changes in a background host without waiting for a window activation, and no longer takes a stale error code for a failure to register delayed rendering ([#2267](https://github.com/Devolutions/IronRDP/issues/2267)) ([3f9a1149b3](https://github.com/Devolutions/IronRDP/commit/3f9a1149b3f4d5d288106d1f8c502b5f4215276b))
+
+
+
+## [[0.9.0](https://github.com/Devolutions/IronRDP/compare/ironrdp-cliprdr-native-v0.8.0...ironrdp-cliprdr-native-v0.9.0)] - 2026-10-27
+
+### <!-- 7 -->Build
+
+- [**breaking**] Update `ironrdp-cliprdr` public dependency to 0.9
+
+
+
+## [[0.8.0](https://github.com/Devolutions/IronRDP/compare/ironrdp-cliprdr-native-v0.7.0...ironrdp-cliprdr-native-v0.8.0)] - 2026-10-23
+
+### <!-- 1 -->Features
+
+- Add the Linux `data_control` module, a Wayland clipboard client for compositors offering `ext-data-control-v1` or `wlr-data-control-unstable-v1`, with delayed rendering ([#2055](https://github.com/Devolutions/IronRDP/issues/2055)) ([a1efb0bb85](https://github.com/Devolutions/IronRDP/commit/a1efb0bb85e1654ba91f1407e77050082ee3d7d2))
+
+- Add `LinuxClipboard`, a Linux CLIPRDR backend for text and images over Wayland data-control with an X11/XWayland fallback ([#2016](https://github.com/Devolutions/IronRDP/issues/2016)) ([aed5ce8ba2](https://github.com/Devolutions/IronRDP/commit/aed5ce8ba225c6d2b17ab39b0d12b3fc65e565bd))
+
+- Add `WinClipboard::with_file_transfer` to copy files in both directions through the Windows clipboard; `WinClipboard::new` leaves file transfer off ([#2179](https://github.com/Devolutions/IronRDP/issues/2179)) ([b9d1400033](https://github.com/Devolutions/IronRDP/commit/b9d140003323f3ae3cd22f91be556e58ed43322e))
+
+### <!-- 4 -->Bug Fixes
+
+- Stop `WinClipboard` advertising handle-based formats, local paths, shell items and OLE storage formats, which it cannot deliver ([#2179](https://github.com/Devolutions/IronRDP/issues/2179)) ([b9d1400033](https://github.com/Devolutions/IronRDP/commit/b9d140003323f3ae3cd22f91be556e58ed43322e))
+
+- Queue backend events that arrive while `WinClipboard` waits for remote data instead of dropping them ([#2179](https://github.com/Devolutions/IronRDP/issues/2179)) ([b9d1400033](https://github.com/Devolutions/IronRDP/commit/b9d140003323f3ae3cd22f91be556e58ed43322e))
+
+- Free the `WinClipboard` window subclass state on drop, and no longer use it after `WM_DESTROY` freed it ([#2179](https://github.com/Devolutions/IronRDP/issues/2179)) ([b9d1400033](https://github.com/Devolutions/IronRDP/commit/b9d140003323f3ae3cd22f91be556e58ed43322e))
+
+- Treat `CLIPBRD_E_CANT_OPEN` as `WinCliprdrError::ClipboardAccessDenied` ([#2179](https://github.com/Devolutions/IronRDP/issues/2179)) ([b9d1400033](https://github.com/Devolutions/IronRDP/commit/b9d140003323f3ae3cd22f91be556e58ed43322e))
+
+### <!-- 7 -->Build
+
+- Raise the minimum supported Rust version to 1.94 ([#1495](https://github.com/Devolutions/IronRDP/issues/1495)) ([0aeea76e95](https://github.com/Devolutions/IronRDP/commit/0aeea76e95e6b6b590d65be353dd00596d50a895))
+
+- [**breaking**] Update `ironrdp-cliprdr` public dependency to 0.8
+
+
+
+
 ## [[0.7.0](https://github.com/Devolutions/IronRDP/compare/ironrdp-cliprdr-native-v0.6.0...ironrdp-cliprdr-native-v0.7.0)] - 2026-07-10
 
 ### <!-- 7 -->Build

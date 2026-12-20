@@ -16,7 +16,7 @@ use anyhow::Context as _;
 use ironrdp_cfg::PropertySetExt as _;
 use ironrdp_client::config::{ConfigBuilder, MissingField};
 use ironrdp_client::output_channel::{OutputEventReceiver, output_channel};
-use ironrdp_client::rail::RailControlEvent;
+use ironrdp_client::rail::{RailControlEvent, RailInputEvent};
 use ironrdp_client::rdp::{
     RailExecuteFailureReason as ClientRailExecuteFailureReason, RdpClient, RdpInputEvent, RdpInputSender,
     RdpOutputEvent,
@@ -27,24 +27,29 @@ use ironrdp_cliprdr::pdu::{ClipboardFileAttributes, ClipboardGeneralCapabilityFl
 use ironrdp_input::{Database, MousePosition, Operation, Scancode, WheelRotations};
 use ironrdp_pdu::rdp::capability_sets::MajorPlatformType;
 use ironrdp_propertyset::{PropertySet, Value};
-use ironrdp_rail::pdu::{ExecutePdu, RailPdu};
+use ironrdp_rail::pdu::{
+    ActivatePdu, ExecutePdu, RailPdu, Rectangle as RailRectangle, SystemCommand, SystemCommandPdu, WindowMovePdu,
+};
 use ironrdp_tls::CertificateValidation;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::mpsc;
+use tracing::instrument::WithSubscriber as _;
 use tracing::{debug, error, info, trace, warn};
 
 #[cfg(windows)]
 use std::collections::BTreeSet;
 
 #[cfg(windows)]
-use ironrdp_rdpdr_native::{RedirectedDrive, WindowsRdpdrBackendFactory};
+use ironrdp_rdpdr_native::{
+    FIRST_NAMED_DRIVE_DEVICE_ID, LogicalDriveWatcher, RedirectedDrive, WindowsRdpdrBackendFactory,
+};
 
 use crate::ipc::{
     ClipboardFileEntry, ConnState, KeyFilter, KeyInput, MAX_CLIPBOARD_FILE_BYTES, MAX_CLIPBOARD_FILE_LIST_ENTRIES,
     MAX_KEY_BATCH_EVENTS, MAX_RAIL_RETAINED_EVENTS, MAX_UNICODE_TEXT_CHARS, NowDiagnostics, Payload, PenFrameRequest,
     PropValue, PropertyDump, PropertyEntry, RailEvent, RailEventDump, RailEventKind, RailExecuteFailureReason,
-    RailExecuteRequest, RailLaunchInfo, RailStatusInfo, Request, Response, StatusInfo, TouchFrameRequest,
-    pen_event_from_request, touch_event_from_request,
+    RailExecuteRequest, RailLaunchInfo, RailStatusInfo, RailWindowAction, RailWindowControlRequest, RailWindowList,
+    Request, Response, SessionInfo, StatusInfo, TouchFrameRequest, pen_event_from_request, touch_event_from_request,
 };
 use crate::known_certificates::{
     ACCEPT_CERTIFICATE_PROPERTY, CertificateRejection, Fingerprint, KnownCertificates, normalize_endpoint,
@@ -279,12 +284,28 @@ impl RdpdrDriveConfig {
 }
 
 /// Startup-only settings that are deliberately unavailable through session IPC.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct DaemonOptions {
     skip_certificate_check: bool,
     rdpdr_drives: Vec<RdpdrDriveConfig>,
+    rdpdr_download_dir: Option<PathBuf>,
     /// Enables Windows WinSCard smartcard redirection when the connect property is unset.
     smartcard: bool,
+    /// Composites the remote cursor into decoded frames when `true`, or emits separate pointer
+    /// state updates for a frontend overlay when `false`.
+    pointer_software_rendering: bool,
+}
+
+impl Default for DaemonOptions {
+    fn default() -> Self {
+        Self {
+            skip_certificate_check: false,
+            rdpdr_drives: Vec::new(),
+            rdpdr_download_dir: None,
+            smartcard: false,
+            pointer_software_rendering: true,
+        }
+    }
 }
 
 impl DaemonOptions {
@@ -310,6 +331,15 @@ impl DaemonOptions {
         self
     }
 
+    /// Exposes one Windows, macOS, or Linux directory as the download-only RDPDR filesystem device `DL`.
+    ///
+    /// The directory must already exist and its path must be absolute.
+    #[must_use]
+    pub fn with_rdpdr_download_dir(mut self, directory: Option<PathBuf>) -> Self {
+        self.rdpdr_download_dir = directory;
+        self
+    }
+
     /// Enables WinSCard smartcard redirection for this daemon (Windows only).
     ///
     /// When `true`, smartcard is used unless a connect/`--prop`/`overlay` value of
@@ -320,7 +350,28 @@ impl DaemonOptions {
         self.smartcard = enabled;
         self
     }
+
+    /// Configures whether the RDP session composites the remote cursor into decoded frames.
+    ///
+    /// Defaults to `true` so headless callers see the cursor in screenshots.
+    /// Set to `false` when a frontend renders the pointer independently via
+    /// [`Daemon::current_cursor`].
+    #[must_use]
+    pub fn with_pointer_software_rendering(mut self, enabled: bool) -> Self {
+        self.pointer_software_rendering = enabled;
+        self
+    }
 }
+
+/// Why a daemon or connection with a download directory refuses other device redirection.
+const DOWNLOAD_COMBINATION_ERROR: &str = "rdpdr download directory cannot be combined with other device redirection";
+
+/// The factory of the download-only `DL` device on this platform.
+#[cfg(windows)]
+type DownloadFactory = ironrdp_rdpdr_native::WindowsDownloadSinkFactory;
+/// The factory of the download-only `DL` device on this platform.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+type DownloadFactory = ironrdp_rdpdr_native::backend::NixRdpdrBackendFactory;
 
 /// The daemon's mutable state: the (single) current session, plus the shared log buffer.
 pub struct Daemon {
@@ -335,16 +386,21 @@ pub struct Daemon {
     /// Whether [`Self::overlay`] contributes any secret (password/token) value, i.e. whether the
     /// caller can omit credentials of its own.
     credentials_loaded: bool,
-    /// Monotonically assigns RAIL ledger generations so observations from a former session cannot be
-    /// mistaken for the active connection.
+    /// Assigns unique session IDs and RAIL ledger generations within this daemon.
     next_rail_generation: Arc<AtomicU64>,
     /// Assigns RAIL launch IDs across every session so they remain unambiguous with their generation.
     next_rail_launch_id: AtomicU64,
+    /// Numbers the sessions, so a caller waiting on one can tell it from a session that replaced it.
+    next_session_id: AtomicU64,
     certificate_validation: CertificateValidation,
     /// Default smartcard enablement when `ironrdp_smartcard` is absent from connect properties.
     smartcard_default: bool,
+    /// Whether the RDP session composites the remote cursor into decoded frames.
+    pointer_software_rendering: bool,
     #[cfg(windows)]
     rdpdr_backend_factory: Option<WindowsRdpdrBackendFactory>,
+    #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
+    download_backend_factory: Option<DownloadFactory>,
     /// Clipboard text, daemon-lifetime so it survives a reconnect. Read and written by
     /// `Request::ClipboardGet` / `Request::ClipboardSet`; read and written by the `CLIPRDR`
     /// backend built fresh for each session (see `crate::clipboard`).
@@ -356,17 +412,25 @@ pub struct Daemon {
 
 /// Per-session state owned by the request handler.
 struct Session {
+    /// Number of this session, unique within the daemon; see [`StatusInfo::session_id`].
+    id: u64,
     input_tx: RdpInputSender,
     input_db: Database,
     destination: String,
     rail_enabled: bool,
     live: Arc<Mutex<Live>>,
     rail_notify: Arc<tokio::sync::Notify>,
+    /// Woken after every output event and at session end, for [`Daemon::wait_frame`].
+    /// The wait re-checks `live` on each wake-up.
+    frame_notify: Arc<tokio::sync::Notify>,
     /// Woken by the `CLIPRDR` backend whenever an in-progress `clipboard_get_file` fetch
     /// advances or finishes; see `crate::clipboard::AgentCliprdrBackend`.
     clipboard_file_notify: Arc<tokio::sync::Notify>,
     now_endpoint: Arc<NowEndpoint>,
     operations: OperationManager,
+    /// Announces drives connected during the session (`DynamicDrives`) until the session ends.
+    #[cfg(windows)]
+    _drive_watcher: Option<LogicalDriveWatcher>,
 }
 
 /// Converts a [`std::time::SystemTime`] to a Windows FILETIME (100-nanosecond intervals since
@@ -476,17 +540,57 @@ struct Live {
     properties: PropertySet,
     state: ConnState,
     error: Option<String>,
-    /// Most recent frame (with the cursor already composited in by the session). Replaced on every
-    /// graphics update; `None` until the first frame arrives.
+    /// Most recent frame (with the cursor already composited in when software pointer rendering is
+    /// enabled).
+    /// Replaced on every graphics update; `None` until the first frame arrives.
     frame: Option<Frame>,
+    /// Number of frames received in this session, which is also the number of the frame in `frame`.
+    ///
+    /// INVARIANT: `frame` is `Some` exactly when `0 < frame_number`.
+    frame_number: u64,
+    /// Number of `Connected` events in this session: the first logon, then each fresh logon after an automatic
+    /// reconnect whose cookie the server rejected, which can bring another desktop size.
+    logons: u64,
+    /// The logon that drew `frame`: a frame kept from before a fresh logon still belongs to the desktop before it.
+    frame_logon: u64,
+    /// Monotonically incremented each time `cursor` changes in this session.
+    cursor_generation: u64,
+    /// Most recent remote pointer appearance for frontends that render the cursor independently.
+    cursor: PointerState,
+    /// Prevents in-flight pointer updates from restoring a cursor after shutdown begins.
+    cursor_closed: bool,
+    pending_pointer_position: Option<MousePosition>,
     rail_initial_execute: Option<(u16, String)>,
     rail: RailLedger,
+    /// RemoteApp windows composed into `frame` when the server presents them as graphics pipeline
+    /// surfaces instead of sending a desktop image.
+    rail_desktop: crate::rail_desktop::RailDesktop,
+    /// Teams call video drawn into `frame`.
+    ///
+    /// UNTESTED: every new session frame goes through `present`, and `consume_output` hands `TeamsVideo` events and
+    /// the events ending a connection to it, bumping `frame_number` when it redraws `frame`. Keep them wired together,
+    /// or RPC consumers see video over a stale frame, or a removed element frozen in place.
+    #[cfg(feature = "teams")]
+    teams_video: crate::teams_video::TeamsFrames,
     /// Set by the certificate callback when strict validation rejects an untrusted certificate, so
     /// the connection failure can tell the caller which fingerprint to trust.
     certificate_rejection: Arc<Mutex<Option<CertificateRejection>>>,
+    /// What the server has reported about the session so far.
+    session_info: SessionInfo,
+    /// What the server has reported since an automatic reconnect began, while that reconnect is in progress.
+    ///
+    /// The reconnect ends with `AutoReconnected` when the server accepts the cookie and returns to the same session.
+    /// It ends with `Connected` when the server rejects the cookie and logs on afresh, and then only these facts hold.
+    ///
+    /// INVARIANT: While this is `Some`, `record_fact` records every fact into it as well as into `session_info`, so it
+    /// holds only what the server reported since the reconnect began.
+    since_reconnecting: Option<SessionInfo>,
 }
 
 const MAX_PENDING_RAIL_LAUNCHES: usize = 64;
+
+/// Frame and RAIL waits reject a timeout longer than this.
+const MAX_WAIT_TIMEOUT_MS: u32 = 60_000;
 
 #[derive(Debug)]
 enum RailLaunchQueueError {
@@ -632,13 +736,110 @@ impl RailLedger {
     }
 }
 
+/// Where a frame comes from: the daemon session and the logon within it.
+///
+/// Two frames with the same origin belong to one desktop. A new session, or a fresh logon after a rejected automatic
+/// reconnect, gives a new origin, whose desktop may have another size.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FrameOrigin {
+    /// Number of the session, unique within the daemon; see [`StatusInfo::session_id`].
+    pub session_id: u64,
+    /// Number of the logon within the session that drew the frame, from 1.
+    pub logon: u64,
+}
+
 /// A decoded frame retained for screenshots. `pixels` are `0x00RRGGBB` (`to_be_bytes()` yields
-/// `[0, R, G, B]`), row-major, `width * height` entries, with the remote cursor blended in.
+/// `[0, R, G, B]`), row-major, `width * height` entries, with the remote cursor blended in when
+/// software pointer rendering is enabled.
 #[derive(Clone)]
 pub struct Frame {
     pub width: u16,
     pub height: u16,
     pub pixels: Vec<u32>,
+}
+
+/// A decoded remote pointer bitmap in non-premultiplied RGBA order.
+///
+/// Decoded from [2.2.9.1.1.4.4] Color Pointer Update (`TS_COLORPOINTERATTRIBUTE`) and
+/// [2.2.9.1.2.1.11] Fast-Path Large Pointer Update (`TS_FP_LARGEPOINTERATTRIBUTE`).
+///
+/// [2.2.9.1.1.4.4]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/09cb545c-6947-4090-a7bd-9a9ab4c2a225
+/// [2.2.9.1.2.1.11]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/f2bfd2bc-cb5f-416a-8c80-acbf14a6f4fd
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PointerBitmap {
+    /// Width of the pointer image in pixels.
+    pub width: u16,
+    /// Height of the pointer image in pixels.
+    pub height: u16,
+    /// Horizontal offset of the pointer hotspot in pixels.
+    pub hotspot_x: u16,
+    /// Vertical offset of the pointer hotspot in pixels.
+    pub hotspot_y: u16,
+    /// Row-major RGBA pixel bytes (`width * height * 4`).
+    pub rgba: Vec<u8>,
+}
+
+/// The remote pointer appearance retained for frontends that render the cursor independently.
+///
+/// Mirrors the system default, hidden, and bitmap pointer updates from [MS-RDPBCGR] section
+/// 2.2.9.1.1.4 ("Server Pointer Update PDU (TS_POINTER_PDU)") and [2.2.9.1.1.4.4] Color Pointer
+/// Update (`TS_COLORPOINTERATTRIBUTE`).
+///
+/// [MS-RDPBCGR]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/
+/// [2.2.9.1.1.4.4]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/09cb545c-6947-4090-a7bd-9a9ab4c2a225
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum PointerState {
+    /// The system default pointer should be shown.
+    #[default]
+    Default,
+    /// The pointer should be hidden.
+    Hidden,
+    /// A custom remote pointer bitmap should be shown.
+    Bitmap(PointerBitmap),
+}
+
+impl Live {
+    /// Presents `frame`, a new session frame, with the Teams call video drawn over it.
+    fn present(&mut self, frame: Frame) {
+        #[cfg(feature = "teams")]
+        let frame = {
+            let windows = self.rail_desktop.teams_video_windows();
+            self.teams_video.present(frame, windows.as_deref())
+        };
+        self.frame = Some(frame);
+        self.frame_number = self.frame_number.saturating_add(1);
+        self.frame_logon = self.logons;
+    }
+
+    fn set_cursor(&mut self, cursor: PointerState) -> bool {
+        if self.cursor == cursor {
+            return false;
+        }
+        self.cursor = cursor;
+        self.cursor_generation = self.cursor_generation.saturating_add(1);
+        true
+    }
+
+    fn reset_cursor(&mut self) -> bool {
+        self.set_cursor(PointerState::Default)
+    }
+
+    fn close_cursor(&mut self) -> bool {
+        self.cursor_closed = true;
+        self.reset_cursor()
+    }
+}
+
+struct PreparedConnect {
+    config: ironrdp_client::config::Config,
+    now_endpoint: Arc<NowEndpoint>,
+    certificate_rejection: Arc<Mutex<Option<CertificateRejection>>>,
+    #[cfg(windows)]
+    rdpdr_factory: Option<WindowsRdpdrBackendFactory>,
+    #[cfg(windows)]
+    drive_selection: Option<ironrdp_rdpdr_native::LogicalDriveSelection>,
+    #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
+    download_factory: Option<DownloadFactory>,
 }
 
 impl Daemon {
@@ -653,11 +854,43 @@ impl Daemon {
         }
         let DaemonOptions {
             rdpdr_drives,
+            rdpdr_download_dir,
             smartcard,
+            pointer_software_rendering,
             ..
         } = options;
+        #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
+        if rdpdr_download_dir.is_some() {
+            anyhow::bail!("rdpdr download directories are only available on Windows, macOS, and Linux");
+        }
         // Overlay may pre-enable smartcard via `ironrdp_smartcard` without a dedicated CLI flag.
         let smartcard_default = smartcard || overlay.enable_smartcard().unwrap_or(false);
+        // Checked before the directory is opened, so a bad combination is reported whatever the directory is.
+        anyhow::ensure!(
+            rdpdr_download_dir.is_none() || (rdpdr_drives.is_empty() && !smartcard_default),
+            DOWNLOAD_COMBINATION_ERROR
+        );
+        #[cfg(windows)]
+        let download_backend_factory = rdpdr_download_dir
+            .as_ref()
+            .map(|directory| {
+                ironrdp_rdpdr_native::WindowsDownloadSinkFactory::new(directory)
+                    .context("open rdpdr download directory")
+            })
+            .transpose()?;
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        let download_backend_factory = rdpdr_download_dir
+            .map(|directory| {
+                anyhow::ensure!(directory.is_absolute(), "rdpdr download directory must be absolute");
+                let path = directory.to_str().context("rdpdr download directory must be UTF-8")?;
+                Ok::<_, anyhow::Error>(
+                    ironrdp_rdpdr_native::backend::NixRdpdrBackendFactory::new(path.to_owned())
+                        .with_download_sink()
+                        .context("open rdpdr download directory")?
+                        .with_drive(1, "DL".to_owned()),
+                )
+            })
+            .transpose()?;
         #[cfg(windows)]
         let rdpdr_backend_factory = rdpdr_backend_factory(rdpdr_drives, smartcard_default)?;
         #[cfg(not(windows))]
@@ -677,10 +910,16 @@ impl Daemon {
             credentials_loaded,
             next_rail_generation: Arc::new(AtomicU64::new(1)),
             next_rail_launch_id: AtomicU64::new(1),
+            next_session_id: AtomicU64::new(1),
             certificate_validation,
             smartcard_default,
+            pointer_software_rendering,
             #[cfg(windows)]
             rdpdr_backend_factory,
+            #[cfg(windows)]
+            download_backend_factory,
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            download_backend_factory,
             clipboard: Arc::new(Mutex::new(crate::clipboard::ClipboardState::default())),
             notification: None,
             shutdown,
@@ -726,11 +965,45 @@ impl Daemon {
     /// # Panics
     ///
     /// Panics if the daemon or session state mutex is poisoned.
+    #[deprecated(note = "use `current_frame_with_origin`, which also tells a new desktop from a new frame")]
     pub fn current_frame(&self) -> Option<Frame> {
+        self.current_frame_with_origin().map(|(frame, _)| frame)
+    }
+
+    /// Returns the latest framebuffer and where it comes from.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the daemon or session state mutex is poisoned.
+    pub fn current_frame_with_origin(&self) -> Option<(Frame, FrameOrigin)> {
+        let guard = self.state.lock().expect("daemon state poisoned");
+        guard.as_ref().and_then(|session| {
+            let live = session.live.lock().expect("session live state poisoned");
+            let origin = FrameOrigin {
+                session_id: session.id,
+                logon: live.frame_logon,
+            };
+            live.frame.clone().map(|frame| (frame, origin))
+        })
+    }
+
+    /// Returns the latest remote pointer generation and state.
+    ///
+    /// Returns `(0, PointerState::Default)` when no session is active.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the daemon or session state mutex is poisoned.
+    #[must_use]
+    pub fn current_cursor(&self) -> (u64, PointerState) {
         let guard = self.state.lock().expect("daemon state poisoned");
         guard
             .as_ref()
-            .and_then(|session| session.live.lock().expect("session live state poisoned").frame.clone())
+            .map(|session| {
+                let live = session.live.lock().expect("session live state poisoned");
+                (live.cursor_generation, live.cursor.clone())
+            })
+            .unwrap_or_default()
     }
 
     async fn handle(&self, request: Request) -> DaemonResponse {
@@ -741,13 +1014,19 @@ impl Daemon {
             } => DaemonResponse::Single(self.connect(properties, log_directive)),
             Request::Disconnect => DaemonResponse::Single(self.disconnect()),
             Request::DisconnectMatching { server } => DaemonResponse::Single(self.disconnect_matching(Some(&server))),
+            Request::Logoff => DaemonResponse::Single(self.logoff().await),
             Request::DaemonStop => DaemonResponse::Single(Response::ok()),
             Request::Status => DaemonResponse::Single(self.status()),
+            Request::SessionInfo => DaemonResponse::Single(self.session_info()),
             Request::QueryProps { filter } => DaemonResponse::Single(self.query_props(filter.as_ref())),
             Request::QueryLogs { substring, last } => {
                 DaemonResponse::Single(self.query_logs(substring.as_deref(), last))
             }
             Request::Screenshot => DaemonResponse::Single(self.screenshot()),
+            Request::WaitFrame {
+                after_frame,
+                timeout_ms,
+            } => DaemonResponse::Single(self.wait_frame(after_frame, timeout_ms).await),
             Request::ClipboardGet => DaemonResponse::Single(self.clipboard_get()),
             Request::ClipboardSet { text } => DaemonResponse::Single(self.clipboard_set(text)),
             Request::ClipboardGetImage => DaemonResponse::Single(self.clipboard_get_image()),
@@ -804,7 +1083,7 @@ impl Daemon {
                 data,
                 last,
             } => DaemonResponse::Single(self.now_stdin(operation_id, data, last).await),
-            Request::NowDiagnostics => DaemonResponse::Single(self.now_diagnostics().await),
+            Request::NowDiagnostics => DaemonResponse::Single(self.now_diagnostics()),
             Request::Touch { encode_time, frames } => DaemonResponse::Single(self.touch(encode_time, frames)),
             Request::Pen { encode_time, frames } => DaemonResponse::Single(self.pen(encode_time, frames)),
             Request::DismissHoveringTouchContact { contact_id } => {
@@ -817,68 +1096,40 @@ impl Daemon {
                 timeout_ms,
             } => DaemonResponse::Single(self.rail_wait(after_sequence, timeout_ms).await),
             Request::RailExecute(request) => DaemonResponse::Single(self.rail_execute(request)),
+            Request::RailWindows => DaemonResponse::Single(self.rail_windows()),
+            Request::RailWindowControl(request) => DaemonResponse::Single(self.rail_window_control(request)),
         }
     }
 
-    fn connect(&self, mut properties: PropertySet, log_directive: Option<String>) -> Response {
-        let _connect_guard = self.connect_lock.lock().expect("connect state poisoned");
-        debug!(?log_directive, "Received connect request");
-        // Refuse to clobber a live session: the previous RDP engine runs on its own thread and is
-        // not torn down by simply replacing the session slot. Require an explicit `disconnect` first.
-        {
-            let guard = self.state.lock().expect("daemon state poisoned");
-            if let Some(session) = guard.as_ref() {
-                let state = session.live.lock().expect("session live state poisoned").state;
-                if matches!(
-                    state,
-                    ConnState::Connecting | ConnState::Connected | ConnState::Disconnecting
-                ) {
-                    debug!("Refusing connect: a session is already active");
-                    return Response::typed_error(
-                        crate::ipc::AgentErrorCategory::Conflict,
-                        format!(
-                            "a session is already active at {}; run `ironrdp-agent session list` or `ironrdp-agent session disconnect`",
-                            session.destination
-                        ),
-                    );
-                }
-            }
-        }
-
+    fn prepare_connect(&self, mut properties: PropertySet) -> Result<PreparedConnect, Response> {
         // Layer the operator-provided overlay on top (overlay wins), so any setting — credentials
         // in particular — can be preconfigured without the (possibly untrusted) caller supplying it.
         properties.merge(&self.overlay);
 
-        // Each RDP session receives a distinct DVC endpoint. It is only contacted later by a NOW
-        // request, after the RDP engine has connected and the proxy has opened its local listener.
-        let now_endpoint = match NowEndpoint::new() {
-            Ok(endpoint) => Arc::new(endpoint),
-            Err(error) => {
-                return Response::typed_error(
-                    crate::ipc::AgentErrorCategory::Internal,
-                    format!("failed to allocate NOW endpoint: {error}"),
-                );
-            }
-        };
+        // Each RDP session receives a distinct DVC endpoint.
+        // The negotiator started below connects to it once the remote host opens the channel.
+        let now_endpoint = NowEndpoint::new().map(Arc::new).map_err(|error| {
+            Response::typed_error(
+                crate::ipc::AgentErrorCategory::Internal,
+                format!("failed to allocate NOW endpoint: {error}"),
+            )
+        })?;
         let certificate_validation = match properties.get::<&str>("ironrdp_certificate_validation") {
             None | Some("strict") => self.certificate_validation,
             Some(value) => {
-                return Response::typed_error(
+                return Err(Response::typed_error(
                     crate::ipc::AgentErrorCategory::InvalidRequest,
                     format!("invalid certificate validation policy '{value}'; configure it when starting the daemon"),
-                );
+                ));
             }
         };
 
-        let builder = match ConfigBuilder::from_property_set(&properties) {
-            Ok(builder) => builder,
-            Err(error) => {
-                return Response::typed_error(
-                    crate::ipc::AgentErrorCategory::InvalidRequest,
-                    format!("invalid configuration: {error:#}"),
-                );
-            }
-        };
+        let builder = ConfigBuilder::from_property_set(&properties).map_err(|error| {
+            Response::typed_error(
+                crate::ipc::AgentErrorCategory::InvalidRequest,
+                format!("invalid configuration: {error:#}"),
+            )
+        })?;
 
         // Derive the headless client identity. These fields are never representable as `.rdp`
         // properties and are never prompted; the daemon supplies them itself.
@@ -892,37 +1143,37 @@ impl Daemon {
             // The headless agent observes validated RAIL state but does not implement local
             // move/size, taskbar, cloak, z-order, or display-power behavior.
             .with_rail_client_status_flags(0)
-            // Headless: composite the remote cursor into the framebuffer so it appears in
-            // screenshots (there is no separate overlay to draw it).
-            .with_pointer_software_rendering(true);
+            // Composite the remote cursor into the framebuffer by default so headless screenshots
+            // include it, or emit separate pointer events when software rendering is disabled.
+            .with_pointer_software_rendering(self.pointer_software_rendering);
         // Under strict validation, a certificate that fails is still accepted when the user has
         // pinned its exact fingerprint for this endpoint in the known-certificates store.
+        // Entra RDS AAD connections forbid caller certificate-validation callbacks (AVD pins
+        // `redirectedServerCert` internally during gateway orchestration).
         let certificate_rejection = Arc::new(Mutex::new(None));
-        let builder = if certificate_validation == CertificateValidation::Strict {
-            let mut store = match KnownCertificates::default_path().and_then(|path| KnownCertificates::load(&path)) {
-                Ok(store) => store,
-                Err(error) => {
-                    return Response::typed_error(
+        let entra_auth_enabled = properties.get::<bool>("enablerdsaadauth").unwrap_or(false);
+        let builder = if certificate_validation == CertificateValidation::Strict
+            && (!entra_auth_enabled || properties.get::<&str>(ACCEPT_CERTIFICATE_PROPERTY).is_some())
+        {
+            let mut store = KnownCertificates::default_path()
+                .and_then(|path| KnownCertificates::load(&path))
+                .map_err(|error| {
+                    Response::typed_error(
                         crate::ipc::AgentErrorCategory::InvalidRequest,
                         format!("invalid known-certificates store: {error:#}"),
-                    );
-                }
-            };
+                    )
+                })?;
             // A caller may accept one pinned certificate for this connection only (like mstsc's
             // "Yes" without "Don't ask me again"). It is no broader than an entry in the store.
             if let Some(entry) = properties.get::<&str>(ACCEPT_CERTIFICATE_PROPERTY) {
-                match KnownCertificates::parse(entry) {
-                    Ok(accepted) => {
-                        for (endpoint, fingerprint) in accepted.entries() {
-                            let _ = store.trust(endpoint, fingerprint);
-                        }
-                    }
-                    Err(error) => {
-                        return Response::typed_error(
-                            crate::ipc::AgentErrorCategory::InvalidRequest,
-                            format!("invalid {ACCEPT_CERTIFICATE_PROPERTY} property: {error:#}"),
-                        );
-                    }
+                let accepted = KnownCertificates::parse(entry).map_err(|error| {
+                    Response::typed_error(
+                        crate::ipc::AgentErrorCategory::InvalidRequest,
+                        format!("invalid {ACCEPT_CERTIFICATE_PROPERTY} property: {error:#}"),
+                    )
+                })?;
+                for (endpoint, fingerprint) in accepted.entries() {
+                    let _ = store.trust(endpoint, fingerprint);
                 }
             }
             let rejection = Arc::clone(&certificate_rejection);
@@ -948,36 +1199,115 @@ impl Daemon {
         // Always set smartcard explicitly so the client feature default (`true`) cannot announce a
         // smartcard device without a matching WinSCard backend.
         let smartcard = properties.enable_smartcard().unwrap_or(self.smartcard_default);
+        // Printer redirection is opt-in: an absent `redirectprinters` leaves it disabled. mstsc writes
+        // `redirectprinters:i:1` by default, so an explicit `ironrdp_rdpdr:i:0` takes precedence.
+        let redirect_printers =
+            properties.redirect_printers().unwrap_or(false) && properties.enable_rdpdr() != Some(false);
+        // mstsc only writes `redirectcomports:i:1` when the user selected ports; it redirects all of them.
+        let redirect_ports =
+            properties.redirect_com_ports().unwrap_or(false) && properties.enable_rdpdr() != Some(false);
+        #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
+        let download_factory = self
+            .download_backend_factory
+            .as_ref()
+            .filter(|_| properties.enable_rdpdr() != Some(false));
+        #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
+        if download_factory.is_some()
+            && (smartcard
+                || redirect_printers
+                || redirect_ports
+                || properties.drive_redirection().is_some_and(|drives| !drives.is_empty()))
+        {
+            return Err(Response::typed_error(
+                crate::ipc::AgentErrorCategory::InvalidRequest,
+                DOWNLOAD_COMBINATION_ERROR,
+            ));
+        }
         #[cfg(windows)]
-        let rdpdr_factory = match resolve_rdpdr_factory(self.rdpdr_backend_factory.as_ref(), smartcard) {
-            Ok(factory) => factory,
-            Err(error) => {
-                return Response::typed_error(
-                    crate::ipc::AgentErrorCategory::Internal,
-                    format!("invalid rdpdr configuration: {error:#}"),
-                );
+        let rdpdr_factory = resolve_rdpdr_factory(
+            self.rdpdr_backend_factory.as_ref(),
+            smartcard,
+            redirect_printers,
+            redirect_ports,
+        )
+        .map_err(|error| {
+            Response::typed_error(
+                crate::ipc::AgentErrorCategory::Internal,
+                format!("invalid rdpdr configuration: {error:#}"),
+            )
+        })?;
+        if let Some(value) = properties.drives_to_redirect() {
+            for entry in ironrdp_cfg::DriveRedirection::unrecognized_entries(value) {
+                warn!(entry, "Ignoring unsupported drivestoredirect entry");
             }
-        };
+        }
+        // Like printers, an explicit `ironrdp_rdpdr:i:0` disables `drivestoredirect`.
         #[cfg(windows)]
-        let builder = if rdpdr_factory.is_some() {
+        let drive_redirection = properties
+            .drive_redirection()
+            .filter(|_| properties.enable_rdpdr() != Some(false))
+            .unwrap_or_default();
+        #[cfg(windows)]
+        let (rdpdr_factory, drive_selection) = crate::drives::logical_drive_factory(rdpdr_factory, drive_redirection)
+            .map_err(|error| {
+            Response::typed_error(
+                crate::ipc::AgentErrorCategory::Internal,
+                format!("invalid rdpdr configuration: {error:#}"),
+            )
+        })?;
+        #[cfg(not(windows))]
+        if properties.drive_redirection().is_some_and(|drives| !drives.is_empty()) {
+            warn!("Ignoring drive redirection request; it is only available on Windows");
+        }
+        #[cfg(windows)]
+        let builder = if download_factory.is_some() || rdpdr_factory.is_some() {
             builder.with_rdpdr(true).with_smartcard(smartcard)
         } else {
             builder.with_smartcard(false)
         };
         #[cfg(not(windows))]
         let builder = if smartcard {
-            return Response::typed_error(
+            return Err(Response::typed_error(
                 crate::ipc::AgentErrorCategory::InvalidRequest,
                 "smartcard redirection is only available on Windows",
-            );
+            ));
         } else {
+            if redirect_printers {
+                // Unlike `ironrdp_smartcard`, stock `.rdp` files commonly carry this property.
+                warn!("Ignoring printer redirection request; it is only available on Windows");
+            }
+            if redirect_ports {
+                warn!("Ignoring port redirection request; it is only available on Windows");
+            }
             // Client feature defaults smartcard on; never announce without a WinSCard backend.
             builder.with_smartcard(false)
         };
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        let builder = if download_factory.is_some() {
+            builder.with_rdpdr(true)
+        } else {
+            builder
+        };
+
+        #[cfg(feature = "teams")]
+        let builder = match properties.get::<&str>(crate::teams_video::TEAMS_PROPERTY) {
+            Some(value) => {
+                let (teams, unrecognized) = crate::teams_video::teams_config(value);
+                for entry in unrecognized {
+                    warn!(entry, "Ignoring an unsupported ironrdp_teams entry");
+                }
+                builder.with_teams(teams)
+            }
+            None => builder,
+        };
+        #[cfg(not(feature = "teams"))]
+        if properties.get::<&str>("ironrdp_teams").is_some() {
+            warn!("Ignoring ironrdp_teams; this build has no Teams media optimization");
+        }
 
         let missing = builder.missing();
         if !missing.is_empty() {
-            return Response::typed_error(
+            return Err(Response::typed_error(
                 crate::ipc::AgentErrorCategory::InvalidRequest,
                 format!(
                     "missing required fields: {}",
@@ -987,19 +1317,71 @@ impl Daemon {
                         .collect::<Vec<_>>()
                         .join(", ")
                 ),
-            );
+            ));
         }
 
-        let config = match builder.build() {
-            Ok(config) => config,
-            Err(error) => {
-                return Response::typed_error(crate::ipc::AgentErrorCategory::InvalidRequest, format!("{error:#}"));
+        let config = builder.build().map_err(|error| {
+            Response::typed_error(crate::ipc::AgentErrorCategory::InvalidRequest, format!("{error:#}"))
+        })?;
+
+        Ok(PreparedConnect {
+            config,
+            now_endpoint,
+            certificate_rejection,
+            #[cfg(windows)]
+            rdpdr_factory,
+            #[cfg(windows)]
+            drive_selection,
+            #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
+            download_factory: download_factory.cloned(),
+        })
+    }
+
+    fn connect(&self, properties: PropertySet, log_directive: Option<String>) -> Response {
+        let _connect_guard = self.connect_lock.lock().expect("connect state poisoned");
+        debug!(?log_directive, "Received connect request");
+        // Refuse to clobber a live session: the previous RDP engine runs on its own thread and is
+        // not torn down by simply replacing the session slot. Require an explicit `disconnect` first.
+        {
+            let guard = self.state.lock().expect("daemon state poisoned");
+            if let Some(session) = guard.as_ref() {
+                let state = session.live.lock().expect("session live state poisoned").state;
+                if matches!(
+                    state,
+                    ConnState::Connecting | ConnState::Connected | ConnState::Disconnecting
+                ) {
+                    debug!("Refusing connect: a session is already active");
+                    return Response::typed_error(
+                        crate::ipc::AgentErrorCategory::Conflict,
+                        format!(
+                            "a session is already active at {}; run `ironrdp-agent session list` or `ironrdp-agent session disconnect`",
+                            session.destination
+                        ),
+                    );
+                }
             }
+        }
+
+        let PreparedConnect {
+            config,
+            now_endpoint,
+            certificate_rejection,
+            #[cfg(windows)]
+            rdpdr_factory,
+            #[cfg(windows)]
+            drive_selection,
+            #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
+            download_factory,
+        } = match self.prepare_connect(properties) {
+            Ok(prepared) => prepared,
+            Err(response) => return response,
         };
 
         // `ConfigBuilder::build` strips every secret property, so the live bag carries no secrets.
         let live_seed = config.properties().clone();
         let destination = config.destination().to_string();
+        #[cfg(windows)]
+        let printer_cache_server = destination.clone();
         let rail_enabled = live_seed.remote_application_mode().unwrap_or(false);
         let initial_rail_execute = if rail_enabled {
             live_seed
@@ -1012,13 +1394,39 @@ impl Daemon {
         };
 
         let (output_tx, output_rx) = output_channel(16);
+        let desktop_size = config.connector().desktop_size;
+        // The client desktop's top-left corner, which a monitor left of or above the primary moves.
+        #[cfg(feature = "teams")]
+        let desktop_origin = config.connector().monitor_layout.as_ref().map_or((0, 0), |layout| {
+            let left = layout.monitors.iter().map(|monitor| monitor.left).min().unwrap_or(0);
+            let top = layout.monitors.iter().map(|monitor| monitor.top).min().unwrap_or(0);
+            (left.min(0), top.min(0))
+        });
         let client = RdpClient::new(config, output_tx);
-        #[cfg(windows)]
-        let client = match rdpdr_factory {
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        let client = match download_factory {
             Some(factory) => client.with_rdpdr_backend_factory(Box::new(factory)),
             None => client,
         };
+        #[cfg(windows)]
+        let client = if let Some(factory) = download_factory {
+            client.with_rdpdr_backend_factory(Box::new(factory))
+        } else {
+            match rdpdr_factory {
+                Some(factory) => client.with_rdpdr_backend_factory(Box::new(crate::printer_cache::with_store(
+                    factory,
+                    &printer_cache_server,
+                ))),
+                None => client,
+            }
+        };
         let input_tx = client.input_sender();
+        #[cfg(windows)]
+        let drive_watcher = drive_selection.and_then(|selection| {
+            crate::drives::watch_logical_drives(selection, input_tx.clone())
+                .inspect_err(|error| warn!(%error, "Drive hotplug is unavailable; redirecting only the drives present at connect"))
+                .ok()
+        });
         let clipboard_file_notify = Arc::new(tokio::sync::Notify::new());
         // State left over from an abruptly-ended previous session is meaningless against this
         // new one, and the remote file list plus its lock id are actively dangerous to keep: a
@@ -1053,24 +1461,38 @@ impl Daemon {
         )));
 
         let rail_notify = Arc::new(tokio::sync::Notify::new());
+        let frame_notify = Arc::new(tokio::sync::Notify::new());
         let live = Arc::new(Mutex::new(Live {
             properties: live_seed,
             state: ConnState::Connecting,
             error: None,
             frame: None,
+            frame_number: 0,
+            logons: 0,
+            frame_logon: 0,
+            cursor_generation: 0,
+            cursor: PointerState::Default,
+            cursor_closed: false,
+            pending_pointer_position: None,
             rail_initial_execute: initial_rail_execute.clone(),
             rail: RailLedger::new(
                 self.next_rail_generation.fetch_add(1, Ordering::Relaxed),
                 1,
                 initial_rail_execute,
             ),
+            rail_desktop: crate::rail_desktop::RailDesktop::new(desktop_size.width, desktop_size.height),
+            #[cfg(feature = "teams")]
+            teams_video: crate::teams_video::TeamsFrames::new(desktop_origin),
             certificate_rejection,
+            session_info: SessionInfo::default(),
+            since_reconnecting: None,
         }));
 
         // Capture this session's logs into the ring buffer (queryable via `Request::QueryLogs`)
         // instead of the daemon's terminal, refined by the caller-supplied directive. The dispatch
         // is installed as the session thread's thread-local default below.
         let dispatch = logbuf::session_dispatch(Arc::clone(&self.logs), log_directive.as_deref());
+        let negotiator_dispatch = dispatch.clone();
 
         // The RDP client engine runs on its own thread with a current-thread runtime, mirroring
         // `ironrdp-viewer`. This sidesteps any `Send` requirement on the connection future.
@@ -1091,27 +1513,40 @@ impl Daemon {
             );
         }
 
-        tokio::spawn(consume_output(
-            output_rx,
-            Arc::clone(&live),
-            self.notification.clone(),
-            Arc::clone(&rail_notify),
-            Arc::clone(&self.next_rail_generation),
-        ));
-
-        info!(%destination, "Started RDP session");
-
-        *self.state.lock().expect("daemon state poisoned") = Some(Session {
+        let session = Session {
+            id: self.next_session_id.fetch_add(1, Ordering::Relaxed),
             input_tx,
             input_db: Database::new(),
             destination,
             rail_enabled,
             live,
             rail_notify,
+            frame_notify,
             clipboard_file_notify,
             operations: OperationManager::new(Arc::clone(&now_endpoint)),
             now_endpoint,
-        });
+            #[cfg(windows)]
+            _drive_watcher: drive_watcher,
+        };
+        let consumer = spawn_output_consumer(
+            &session,
+            output_rx,
+            self.notification.clone(),
+            Arc::clone(&self.next_rail_generation),
+        );
+
+        // The NOW host abandons a channel whose client stays silent, so negotiation cannot wait
+        // for a request.
+        // The negotiator runs under the session's dispatch so its logs reach the session's log
+        // buffer.
+        tokio::spawn(
+            negotiate_until_session_ends(Arc::clone(&session.now_endpoint), consumer)
+                .with_subscriber(negotiator_dispatch),
+        );
+
+        info!(destination = %session.destination, "Started RDP session");
+
+        *self.state.lock().expect("daemon state poisoned") = Some(session);
 
         Response::ok()
     }
@@ -1169,12 +1604,18 @@ impl Daemon {
                         info!(destination = %session.destination, "Cancelling RDP connection");
                         session.input_tx.request_close();
                         live.state = ConnState::Disconnecting;
+                        if live.close_cursor() {
+                            notify(&self.notification);
+                        }
                         Response::ok()
                     }
                     ConnState::Connected => {
                         info!(destination = %session.destination, "Disconnecting RDP session");
                         session.input_tx.request_graceful_close();
                         live.state = ConnState::Disconnecting;
+                        if live.close_cursor() {
+                            notify(&self.notification);
+                        }
                         Response::ok()
                     }
                     // Already shutting down or terminated: nothing to do (idempotent).
@@ -1195,40 +1636,103 @@ impl Daemon {
                 message: None,
                 credentials_loaded: self.credentials_loaded,
                 untrusted_certificate: None,
+                frame_number: None,
+                session_id: None,
             },
             Some(session) => {
                 let live = session.live.lock().expect("session live state poisoned");
-                let (width, height) = match &live.frame {
-                    Some(frame) => (Some(frame.width), Some(frame.height)),
-                    None => (None, None),
-                };
-                let untrusted_certificate = if live.state == ConnState::Failed {
-                    live.certificate_rejection
-                        .lock()
-                        .expect("certificate rejection poisoned")
-                        .as_ref()
-                        .map(|rejection| {
-                            Box::new(crate::ipc::UntrustedCertificate {
-                                endpoint: rejection.endpoint.clone(),
-                                sha256: rejection.fingerprint.to_string(),
-                                reason: rejection.reason.clone(),
-                            })
-                        })
-                } else {
-                    None
-                };
-                StatusInfo {
-                    state: live.state,
-                    destination: Some(session.destination.clone()),
-                    width,
-                    height,
-                    message: live.error.clone(),
-                    credentials_loaded: self.credentials_loaded,
-                    untrusted_certificate,
-                }
+                self.session_status(session.id, &session.destination, &live)
             }
         };
         Response::Ok(Payload::Status(info))
+    }
+
+    fn session_status(&self, session_id: u64, destination: &str, live: &Live) -> StatusInfo {
+        let (width, height, frame_number) = match &live.frame {
+            Some(frame) => (Some(frame.width), Some(frame.height), Some(live.frame_number)),
+            None => (None, None, None),
+        };
+        let untrusted_certificate = if live.state == ConnState::Failed {
+            live.certificate_rejection
+                .lock()
+                .expect("certificate rejection poisoned")
+                .as_ref()
+                .map(|rejection| {
+                    Box::new(crate::ipc::UntrustedCertificate {
+                        endpoint: rejection.endpoint.clone(),
+                        sha256: rejection.fingerprint.to_string(),
+                        reason: rejection.reason.clone(),
+                    })
+                })
+        } else {
+            None
+        };
+        StatusInfo {
+            state: live.state,
+            destination: Some(destination.to_owned()),
+            width,
+            height,
+            message: live.error.clone(),
+            credentials_loaded: self.credentials_loaded,
+            untrusted_certificate,
+            frame_number,
+            session_id: Some(session_id),
+        }
+    }
+
+    /// Replies with the session status once a frame newer than `after_frame` has arrived.
+    ///
+    /// The reply is an error when the session ends or the timeout elapses first, so neither can pass for the frame.
+    ///
+    /// INVARIANT: An `Ok` reply carries `frame_number: Some(n)` with `after_frame < n`.
+    async fn wait_frame(&self, after_frame: u64, timeout_ms: u32) -> Response {
+        if MAX_WAIT_TIMEOUT_MS < timeout_ms {
+            return Response::typed_error(
+                crate::ipc::AgentErrorCategory::InvalidRequest,
+                format!("frame wait timeout exceeds {MAX_WAIT_TIMEOUT_MS} ms"),
+            );
+        }
+        let (session_id, destination, live, frame_notify) = {
+            let guard = self.state.lock().expect("daemon state poisoned");
+            let Some(session) = guard.as_ref() else {
+                return Response::typed_error(crate::ipc::AgentErrorCategory::Unavailable, "no active session");
+            };
+            (
+                session.id,
+                session.destination.clone(),
+                Arc::clone(&session.live),
+                Arc::clone(&session.frame_notify),
+            )
+        };
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(u64::from(timeout_ms));
+        loop {
+            let notified = frame_notify.notified();
+            tokio::pin!(notified);
+            let _ = notified.as_mut().enable();
+            {
+                // A frame that arrives with the session's end or the deadline still counts, so it is checked first.
+                let live = live.lock().expect("session live state poisoned");
+                if after_frame < live.frame_number {
+                    return Response::Ok(Payload::Status(self.session_status(session_id, &destination, &live)));
+                }
+                let failure = if matches!(live.state, ConnState::Disconnected | ConnState::Failed) {
+                    Some("session ended")
+                } else if deadline <= tokio::time::Instant::now() {
+                    Some("frame wait timed out")
+                } else {
+                    None
+                };
+                if let Some(failure) = failure {
+                    return Response::typed_error(
+                        crate::ipc::AgentErrorCategory::Unavailable,
+                        format!("{failure} at frame {}", live.frame_number),
+                    );
+                }
+            }
+
+            // The check above decides whether the deadline has passed, so the outcome here isn't needed.
+            let _ = tokio::time::timeout_at(deadline, &mut notified).await;
+        }
     }
 
     fn query_props(&self, filter: Option<&KeyFilter>) -> Response {
@@ -1268,6 +1772,15 @@ impl Daemon {
         Response::Ok(Payload::Logs(lines))
     }
 
+    fn session_info(&self) -> Response {
+        let guard = self.state.lock().expect("daemon state poisoned");
+        let Some(session) = guard.as_ref() else {
+            return Response::typed_error(crate::ipc::AgentErrorCategory::Unavailable, "no active session");
+        };
+        let live = session.live.lock().expect("session live state poisoned");
+        Response::Ok(Payload::SessionInfo(live.session_info.clone()))
+    }
+
     fn rail_status(&self) -> Response {
         let guard = self.state.lock().expect("daemon state poisoned");
         let Some(session) = guard.as_ref() else {
@@ -1287,11 +1800,10 @@ impl Daemon {
     }
 
     async fn rail_wait(&self, after_sequence: Option<u64>, timeout_ms: u32) -> Response {
-        const MAX_RAIL_WAIT_MS: u32 = 60_000;
-        if timeout_ms > MAX_RAIL_WAIT_MS {
+        if MAX_WAIT_TIMEOUT_MS < timeout_ms {
             return Response::typed_error(
                 crate::ipc::AgentErrorCategory::InvalidRequest,
-                format!("RAIL wait timeout exceeds {MAX_RAIL_WAIT_MS} ms"),
+                format!("RAIL wait timeout exceeds {MAX_WAIT_TIMEOUT_MS} ms"),
             );
         }
         let (live, rail_notify) = {
@@ -1385,6 +1897,94 @@ impl Daemon {
         permit.send(RdpInputEvent::RailExecute(execute));
         session.rail_notify.notify_waiters();
         Response::Ok(Payload::RailLaunch(launch))
+    }
+
+    fn rail_windows(&self) -> Response {
+        let guard = self.state.lock().expect("daemon state poisoned");
+        let Some(session) = guard.as_ref() else {
+            return Response::typed_error(crate::ipc::AgentErrorCategory::Unavailable, "no active session");
+        };
+        let live = session.live.lock().expect("session live state poisoned");
+        Response::Ok(Payload::RailWindows(RailWindowList {
+            generation: live.rail.generation,
+            windows: live.rail_desktop.window_infos(),
+        }))
+    }
+
+    fn rail_window_control(&self, request: RailWindowControlRequest) -> Response {
+        let RailWindowControlRequest { window_id, action } = request;
+        let event = match action {
+            RailWindowAction::Activate => RailInputEvent::Activate(ActivatePdu {
+                window_id,
+                enabled: true,
+            }),
+            RailWindowAction::Move {
+                left,
+                top,
+                right,
+                bottom,
+            } => {
+                if right <= left || bottom <= top {
+                    return Response::typed_error(
+                        crate::ipc::AgentErrorCategory::InvalidRequest,
+                        "RAIL window rectangle is empty",
+                    );
+                }
+                RailInputEvent::WindowMove(WindowMovePdu {
+                    window_id,
+                    rectangle: RailRectangle {
+                        left,
+                        top,
+                        right,
+                        bottom,
+                    },
+                })
+            }
+            RailWindowAction::SystemCommand(raw) => match SystemCommand::try_from(raw) {
+                Ok(command) => RailInputEvent::SystemCommand(SystemCommandPdu { window_id, command }),
+                Err(_) => {
+                    return Response::typed_error(
+                        crate::ipc::AgentErrorCategory::InvalidRequest,
+                        format!("unsupported RAIL system command 0x{raw:04X}"),
+                    );
+                }
+            },
+        };
+
+        let guard = self.state.lock().expect("daemon state poisoned");
+        let Some(session) = guard.as_ref() else {
+            return Response::typed_error(crate::ipc::AgentErrorCategory::Unavailable, "no active session");
+        };
+        if !session.rail_enabled {
+            return Response::typed_error(
+                crate::ipc::AgentErrorCategory::Unavailable,
+                "RAIL is not enabled for this session",
+            );
+        }
+        let live = session.live.lock().expect("session live state poisoned");
+        if !matches!(live.state, ConnState::Connected) || !live.rail.handshake_complete {
+            return Response::typed_error(
+                crate::ipc::AgentErrorCategory::Unavailable,
+                "RAIL session is not ready for window control",
+            );
+        }
+        if !live.rail_desktop.knows_window(window_id) {
+            return Response::typed_error(
+                crate::ipc::AgentErrorCategory::InvalidRequest,
+                format!("unknown RAIL window 0x{window_id:08X}"),
+            );
+        }
+        drop(live);
+        match session.input_tx.try_reserve() {
+            Ok(permit) => {
+                permit.send(RdpInputEvent::Rail(event));
+                Response::ok()
+            }
+            Err(_) => Response::typed_error(
+                crate::ipc::AgentErrorCategory::Unavailable,
+                "session input channel is unavailable",
+            ),
+        }
     }
 
     fn screenshot(&self) -> Response {
@@ -1829,7 +2429,8 @@ impl Daemon {
 
     /// Requests that the active RDP session resize.
     pub fn resize(&self, width: u16, height: u16) -> Response {
-        match self.try_resize(width, height) {
+        // No window/DPI concept in a headless agent: request the plain pixel size unscaled.
+        match self.try_resize(width, height, 100) {
             Ok(()) => Response::ok(),
             Err(ResizeError::InvalidDimensions) => Response::typed_error(
                 crate::ipc::AgentErrorCategory::InvalidRequest,
@@ -1851,10 +2452,13 @@ impl Daemon {
 
     /// Attempts to enqueue a resize without flattening temporary input-channel backpressure.
     ///
+    /// `scale_factor` is the desktop scale factor in percent: 100 for a headless agent, or the
+    /// DPI scale of the window presenting the session.
+    ///
     /// # Panics
     ///
     /// Panics if the daemon state mutex is poisoned.
-    pub fn try_resize(&self, width: u16, height: u16) -> Result<(), ResizeError> {
+    pub fn try_resize(&self, width: u16, height: u16, scale_factor: u32) -> Result<(), ResizeError> {
         if width == 0 || height == 0 {
             return Err(ResizeError::InvalidDimensions);
         }
@@ -1865,8 +2469,7 @@ impl Daemon {
         match session.input_tx.try_send(RdpInputEvent::Resize {
             width,
             height,
-            // No window/DPI concept in a headless agent: request the plain pixel size unscaled.
-            scale_factor: 100,
+            scale_factor,
             physical_size: None,
         }) {
             Ok(()) => Ok(()),
@@ -1999,6 +2602,16 @@ impl Daemon {
                 );
             }
         };
+        if let Some(position) = session
+            .live
+            .lock()
+            .expect("session live state poisoned")
+            .pending_pointer_position
+            .take()
+        {
+            // Update click coordinates without echoing the server's movement.
+            let _ = session.input_db.apply([Operation::MouseMove(position)]);
+        }
         let events = session.input_db.apply(operations);
         if events.is_empty() {
             return Response::ok();
@@ -2028,6 +2641,20 @@ impl Daemon {
         };
         match operations.capabilities().await {
             Ok(capabilities) => Response::Ok(Payload::NowCapabilities(capabilities)),
+            Err(error) => Response::Err(error),
+        }
+    }
+
+    async fn logoff(&self) -> Response {
+        let operations = match self.operations() {
+            Ok(operations) => operations,
+            Err(response) => return response,
+        };
+        match operations.session_logoff().await {
+            Ok(()) => {
+                info!("Requested a logoff through the NOW agent");
+                Response::ok()
+            }
             Err(error) => Response::Err(error),
         }
     }
@@ -2110,7 +2737,7 @@ impl Daemon {
         }
     }
 
-    async fn now_diagnostics(&self) -> Response {
+    fn now_diagnostics(&self) -> Response {
         let endpoint = match self
             .state
             .lock()
@@ -2123,7 +2750,7 @@ impl Daemon {
                 return Response::typed_error(crate::ipc::AgentErrorCategory::Unavailable, "no active RDP session");
             }
         };
-        let (connected, capabilities) = endpoint.diagnostic_snapshot().await;
+        let (connected, capabilities) = endpoint.diagnostic_snapshot();
         let capabilities = capabilities.map(|capabilities| NowDiagnostics {
             endpoint_allocated: true,
             connected,
@@ -2148,19 +2775,74 @@ impl Daemon {
     }
 }
 
+/// Keeps the endpoint negotiated until the session's output consumer ends, which is when the
+/// session ends.
+async fn negotiate_until_session_ends(endpoint: Arc<NowEndpoint>, consumer: tokio::task::JoinHandle<()>) {
+    tokio::select! {
+        () = endpoint.keep_negotiated() => {}
+        _ = consumer => {}
+    }
+}
+
+/// Spawns the output consumer for `session`, which signals the session's own wake-up handles.
+fn spawn_output_consumer(
+    session: &Session,
+    output_rx: OutputEventReceiver,
+    notification: Option<mpsc::Sender<()>>,
+    next_rail_generation: Arc<AtomicU64>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(consume_output(
+        output_rx,
+        Arc::clone(&session.live),
+        notification,
+        Arc::clone(&session.rail_notify),
+        Arc::clone(&session.frame_notify),
+        next_rail_generation,
+    ))
+}
+
+/// Records a fact the server reported, and notes it as reported since an automatic reconnect began when one has.
+fn record_fact(live: &mut Live, apply: impl Fn(&mut SessionInfo)) {
+    apply(&mut live.session_info);
+    if let Some(reported_since) = live.since_reconnecting.as_mut() {
+        apply(reported_since);
+    }
+}
+
 /// Consumes the bounded output-event stream, keeping the live state current.
 async fn consume_output(
     mut output_rx: OutputEventReceiver,
     live: Arc<Mutex<Live>>,
     notification: Option<mpsc::Sender<()>>,
     rail_notify: Arc<tokio::sync::Notify>,
+    frame_notify: Arc<tokio::sync::Notify>,
     next_rail_generation: Arc<AtomicU64>,
 ) {
     while let Some(event) = output_rx.recv().await {
         let mut guard = live.lock().expect("session live state poisoned");
         let previous = guard.state;
+        #[cfg(feature = "teams")]
+        if ironrdp_client::teams::overlay::ends_elements(&event) {
+            let live = &mut *guard;
+            let windows = live.rail_desktop.teams_video_windows();
+            if live
+                .teams_video
+                .end_elements(&event, &mut live.frame, windows.as_deref())
+            {
+                live.frame_number = live.frame_number.saturating_add(1);
+            }
+        }
         let rail_changed = match event {
+            RdpOutputEvent::Authentication { .. } => false,
             RdpOutputEvent::Connected => {
+                guard.logons = guard.logons.saturating_add(1);
+                // A `Connected` that ends an automatic reconnect means the server rejected the cookie and logged on
+                // afresh, so the facts from before belong to a session this connection didn't return to.
+                if let Some(reported_since) = guard.since_reconnecting.take() {
+                    guard.session_info = reported_since;
+                    let _ = guard.reset_cursor();
+                    guard.rail_desktop.reset();
+                }
                 guard.state = ConnState::Connected;
                 guard.error = None;
                 if previous != ConnState::Connected {
@@ -2168,10 +2850,86 @@ async fn consume_output(
                 }
                 false
             }
-            RdpOutputEvent::LoginComplete => false,
+            RdpOutputEvent::AutoReconnecting { .. } => {
+                // The facts so far stay reported until the reconnect ends and says whether they still hold.
+                guard.since_reconnecting = Some(SessionInfo::default());
+                false
+            }
+            RdpOutputEvent::DesktopSize(size) => {
+                // RemoteApp windows may be all the session presents, with no desktop image to say
+                // the desktop changed size.
+                guard.rail_desktop.resize(size.width, size.height);
+                if let Some(frame) = guard.rail_desktop.compose() {
+                    guard.present(frame);
+                }
+                false
+            }
+            RdpOutputEvent::AutoReconnected => {
+                // The server accepted the cookie and returned to the same session, so every fact still holds.
+                guard.since_reconnecting = None;
+                false
+            }
+            RdpOutputEvent::LoginComplete => {
+                record_fact(&mut guard, |info| info.logon_complete = true);
+                false
+            }
+            RdpOutputEvent::RemoteSessionId(session_id) => {
+                record_fact(&mut guard, |info| info.remote_session_id = Some(session_id));
+                false
+            }
+            RdpOutputEvent::MonitorLayout(monitors) => {
+                let monitors: Vec<_> = monitors
+                    .iter()
+                    .map(|monitor| crate::ipc::MonitorInfo {
+                        left: monitor.left,
+                        top: monitor.top,
+                        right: monitor.right,
+                        bottom: monitor.bottom,
+                        primary: monitor.flags.contains(ironrdp_pdu::gcc::MonitorFlags::PRIMARY),
+                    })
+                    .collect();
+                record_fact(&mut guard, |info| info.monitors = monitors.clone());
+                false
+            }
+            RdpOutputEvent::NetworkCharacteristics {
+                base_rtt_ms,
+                bandwidth_kbps,
+                average_rtt_ms,
+            } => {
+                // [MS-RDPBCGR] 2.2.14.1.5 makes baseRTT and bandwidth optional in each result.
+                // A result without one keeps the value reported before.
+                record_fact(&mut guard, |info| {
+                    let previous = info.network;
+                    info.network = Some(crate::ipc::NetworkCharacteristicsInfo {
+                        base_rtt_ms: base_rtt_ms.or_else(|| previous.and_then(|network| network.base_rtt_ms)),
+                        bandwidth_kbps: bandwidth_kbps.or_else(|| previous.and_then(|network| network.bandwidth_kbps)),
+                        average_rtt_ms,
+                    });
+                });
+                false
+            }
+            RdpOutputEvent::LogonError(error) => {
+                let logon_error = crate::ipc::LogonErrorInfo {
+                    notification_type: error.error_type.as_u32(),
+                    notification_data: error.error_data.to_u32(),
+                };
+                record_fact(&mut guard, |info| info.logon_error = Some(logon_error));
+                false
+            }
+            // The daemon has no keyboard, IME, speaker or status display to update.
+            RdpOutputEvent::KeyboardIndicators(_)
+            | RdpOutputEvent::KeyboardImeStatus(_)
+            | RdpOutputEvent::PlaySound(_)
+            | RdpOutputEvent::ServerStatus(_) => false,
             RdpOutputEvent::WindowingOrders(orders) => {
+                guard.rail_desktop.apply_orders(&orders);
+                // Moving, hiding or closing a window changes the composed desktop too.
+                if let Some(frame) = guard.rail_desktop.compose() {
+                    guard.present(frame);
+                }
                 guard.rail.record(RailEventKind::WindowingOrders {
-                    byte_count: u32::try_from(orders.len()).unwrap_or(u32::MAX),
+                    byte_count: u32::try_from(ironrdp_pdu::window::slow_path_windowing_orders_update_size(&orders))
+                        .unwrap_or(u32::MAX),
                 });
                 true
             }
@@ -2181,6 +2939,7 @@ async fn consume_output(
                 queued_execute_count,
             } => {
                 guard.rail.handshake_complete = true;
+                guard.rail.desktop_synchronized = false;
                 guard.rail.record(RailEventKind::Handshake {
                     handshake_ex_flags,
                     initialization_message_count: u16::try_from(initialization_message_count).unwrap_or(u16::MAX),
@@ -2255,11 +3014,18 @@ async fn consume_output(
                     RailControlEvent::ZOrderSync(_) => "z-order-sync",
                     RailControlEvent::Cloak(_) => "cloak",
                     RailControlEvent::PowerDisplayRequest(_) => "power-display-request",
+                    RailControlEvent::MinMaxInfo(_) => "min-max-info",
+                    RailControlEvent::LocalMoveSize(_) => "local-move-size",
+                    RailControlEvent::TaskbarInfo(_) => "taskbar-info",
                 };
                 guard.rail.record(RailEventKind::Control { kind: kind.to_owned() });
                 true
             }
             RdpOutputEvent::DisplayResizeFallback(_) => {
+                guard.session_info = SessionInfo::default();
+                guard.since_reconnecting = None;
+                let _ = guard.reset_cursor();
+                guard.rail_desktop.reset();
                 let next_sequence = guard.rail.next_sequence;
                 guard.rail = RailLedger::new(
                     next_rail_generation.fetch_add(1, Ordering::Relaxed),
@@ -2273,11 +3039,15 @@ async fn consume_output(
                 let height = height.get();
                 guard.properties.insert("desktopwidth", width);
                 guard.properties.insert("desktopheight", height);
-                guard.frame = Some(Frame {
+                // Once RemoteApp windows show content, the frame is composed from them: the
+                // session's own desktop image, which the server leaves blank, would hide them.
+                guard.rail_desktop.resize(width, height);
+                let frame = guard.rail_desktop.compose().unwrap_or(Frame {
                     width,
                     height,
                     pixels: buffer,
                 });
+                guard.present(frame);
                 guard.state = ConnState::Connected;
                 guard.error = None;
                 if previous != ConnState::Connected {
@@ -2285,8 +3055,37 @@ async fn consume_output(
                 }
                 false
             }
+            RdpOutputEvent::PointerPosition { x, y } => {
+                guard.pending_pointer_position = Some(MousePosition { x, y });
+                false
+            }
+            RdpOutputEvent::PointerDefault => {
+                if !guard.cursor_closed {
+                    let _ = guard.set_cursor(PointerState::Default);
+                }
+                false
+            }
+            RdpOutputEvent::PointerHidden => {
+                if !guard.cursor_closed {
+                    let _ = guard.set_cursor(PointerState::Hidden);
+                }
+                false
+            }
+            RdpOutputEvent::PointerBitmap(pointer) => {
+                if !guard.cursor_closed {
+                    let _ = guard.set_cursor(PointerState::Bitmap(PointerBitmap {
+                        width: pointer.width,
+                        height: pointer.height,
+                        hotspot_x: pointer.hotspot_x,
+                        hotspot_y: pointer.hotspot_y,
+                        rgba: pointer.bitmap_data.clone(),
+                    }));
+                }
+                false
+            }
             RdpOutputEvent::ConnectionFailure(error) => {
                 guard.state = ConnState::Failed;
+                let _ = guard.close_cursor();
                 let error = error.report();
                 let rejection = guard
                     .certificate_rejection
@@ -2303,6 +3102,10 @@ async fn consume_output(
             }
             RdpOutputEvent::Terminated(Ok(reason)) => {
                 guard.state = ConnState::Disconnected;
+                let _ = guard.close_cursor();
+                // `ironrdp-agent session logoff` recognizes a logoff by finding the Set Error Info
+                // description from `ironrdp-pdu` in this message, so it must keep embedding the
+                // reason's description (`terminated_status_embeds_the_host_disconnect_description`).
                 guard.error = Some(format!("{reason:?}"));
                 let rail_changed = guard.rail.fail_pending_launches();
                 info!(?reason, "Session terminated");
@@ -2310,20 +3113,47 @@ async fn consume_output(
             }
             RdpOutputEvent::Terminated(Err(error)) => {
                 guard.state = ConnState::Failed;
+                let _ = guard.close_cursor();
                 let error = error.report();
                 guard.error = Some(error.to_string());
                 let rail_changed = guard.rail.fail_pending_launches();
                 warn!(%error, "Session terminated with an error");
                 rail_changed
             }
-            // With software pointer rendering the cursor is composited into the `Image` frames
-            // above; the remaining pointer events (default/hidden) carry no live state we track.
+            RdpOutputEvent::ServerRedirected { target } => {
+                info!(%target, "Session redirected by the server");
+                // What was reported so far describes the server that redirected, not the target.
+                guard.session_info = SessionInfo::default();
+                guard.since_reconnecting = None;
+                let _ = guard.reset_cursor();
+                guard.rail_desktop.reset();
+                false
+            }
+            RdpOutputEvent::WindowSurfaceUpdates(updates) => {
+                if guard.rail_desktop.apply_surface_updates(&updates)
+                    && let Some(frame) = guard.rail_desktop.compose()
+                {
+                    guard.present(frame);
+                }
+                false
+            }
+            #[cfg(feature = "teams")]
+            RdpOutputEvent::TeamsVideo(event) => {
+                let live = &mut *guard;
+                let windows = live.rail_desktop.teams_video_windows();
+                if live.teams_video.apply(event, &mut live.frame, windows.as_deref()) {
+                    live.frame_number = live.frame_number.saturating_add(1);
+                }
+                false
+            }
+            // Remaining output events (such as desktop diffs) carry no live state tracked by the daemon.
             _ => false,
         };
         drop(guard);
         if rail_changed {
             rail_notify.notify_waiters();
         }
+        frame_notify.notify_waiters();
         notify(&notification);
     }
 
@@ -2336,11 +3166,13 @@ async fn consume_output(
     ) {
         guard.state = ConnState::Disconnected;
     }
+    let _ = guard.close_cursor();
     let rail_changed = guard.rail.fail_pending_launches();
     drop(guard);
     if rail_changed {
         rail_notify.notify_waiters();
     }
+    frame_notify.notify_waiters();
     notify(&notification);
 }
 
@@ -2456,8 +3288,10 @@ fn rdpdr_backend_factory(
                 anyhow::bail!("rdpdr volume roots must be unique");
             }
 
-            let device_id =
-                u32::try_from(index + 1).map_err(|_| anyhow::anyhow!("too many rdpdr drive configurations"))?;
+            let device_id = u32::try_from(index)
+                .ok()
+                .and_then(|index| index.checked_add(FIRST_NAMED_DRIVE_DEVICE_ID))
+                .ok_or_else(|| anyhow::anyhow!("too many rdpdr drive configurations"))?;
             RedirectedDrive::new(device_id, &drive.display_name, &drive.root_path, false)
                 .map_err(|error| anyhow::anyhow!("invalid rdpdr drive configuration: {error}"))
         })
@@ -2470,29 +3304,33 @@ fn rdpdr_backend_factory(
 }
 
 /// Resolves the RDPDR factory for one connect: clone the startup factory (if any) and apply the
-/// effective smartcard flag. Smartcard-only sessions may create an empty-drive factory on demand.
-/// An empty-drive factory is dropped when smartcard is disabled so RDPDR is not attached without a
-/// device to announce.
+/// effective smartcard and printer flags. Smartcard- or printer-only sessions may create an
+/// empty-drive factory on demand. An empty-drive factory is dropped when both are disabled so
+/// RDPDR is not attached without a device to announce.
 #[cfg(windows)]
 fn resolve_rdpdr_factory(
     base: Option<&WindowsRdpdrBackendFactory>,
     smartcard: bool,
+    redirect_printers: bool,
+    redirect_ports: bool,
 ) -> anyhow::Result<Option<WindowsRdpdrBackendFactory>> {
-    match base {
-        Some(factory) => {
-            let factory = factory.clone().with_smartcard(smartcard);
-            if factory.initial_drives().is_empty() && !smartcard {
-                Ok(None)
-            } else {
-                Ok(Some(factory))
-            }
-        }
-        None if smartcard => WindowsRdpdrBackendFactory::from_drives(Vec::new())
-            .map(|factory| factory.with_smartcard(true))
-            .map(Some)
-            .map_err(|error| anyhow::anyhow!("invalid smartcard-only rdpdr configuration: {error}")),
-        None => Ok(None),
+    let factory = match base {
+        Some(factory) => factory.clone(),
+        None if smartcard || redirect_printers || redirect_ports => WindowsRdpdrBackendFactory::from_drives(Vec::new())
+            .map_err(|error| anyhow::anyhow!("invalid rdpdr configuration: {error}"))?,
+        None => return Ok(None),
+    };
+    if factory.initial_drives().is_empty() && !smartcard && !redirect_printers && !redirect_ports {
+        return Ok(None);
     }
+    Ok(Some(
+        factory
+            .with_smartcard(smartcard)
+            .with_default_printer(redirect_printers)
+            .with_port_redirection(ironrdp_rdpdr_native::WindowsPortRedirection::from_enabled(
+                redirect_ports,
+            )),
+    ))
 }
 
 #[cfg(windows)]
@@ -2539,7 +3377,7 @@ mod tests {
     use ironrdp_cfg::{GatewayUsageMethod, PropertySetExt as _};
     use tokio::sync::mpsc;
 
-    use ironrdp_client::output_channel::output_channel;
+    use ironrdp_client::output_channel::{OutputEventReceiver, output_channel};
     use ironrdp_client::rdp::{RdpInputEvent, RdpInputSender};
     use ironrdp_cliprdr::chunked_fetch::{ChunkedFetch, ChunkedFetchProgress};
     use ironrdp_cliprdr::pdu::{ClipboardGeneralCapabilityFlags, FileDescriptor};
@@ -2548,13 +3386,16 @@ mod tests {
     use ironrdp_propertyset::PropertySet;
 
     use super::{
-        BoundedLog, ConnState, Daemon, DaemonOptions, Live, MAX_PENDING_RAIL_LAUNCHES, MAX_RAIL_RETAINED_EVENTS,
-        MAX_UNICODE_TEXT_CHARS, NowEndpoint, OperationManager, RailLedger, RdpdrDriveConfig, Request, ResizeError,
-        Scancode, Session, consume_output, enqueue_unicode_text, filetime_to_unix_secs, notify,
-        system_time_to_filetime,
+        BoundedLog, ConnState, DOWNLOAD_COMBINATION_ERROR, Daemon, DaemonOptions, Frame, Live,
+        MAX_PENDING_RAIL_LAUNCHES, MAX_RAIL_RETAINED_EVENTS, MAX_UNICODE_TEXT_CHARS, NowEndpoint, OperationManager,
+        PointerBitmap, PointerState, RailLedger, RdpdrDriveConfig, Request, ResizeError, Scancode, Session,
+        consume_output, enqueue_unicode_text, filetime_to_unix_secs, negotiate_until_session_ends, notify,
+        spawn_output_consumer, system_time_to_filetime,
     };
     use crate::ipc::{AgentErrorCategory, Payload, Response};
-    use ironrdp_rpc::ipc::{RailEventKind, RailExecuteRequest, RailLaunchInfo};
+    use ironrdp_rpc::ipc::{
+        RailEventKind, RailExecuteRequest, RailLaunchInfo, RailWindowAction, RailWindowControlRequest,
+    };
     use ironrdp_tls::CertificateValidation;
 
     #[test]
@@ -2684,17 +3525,11 @@ mod tests {
 
     #[tokio::test]
     async fn resize_fallback_starts_a_new_rail_generation() {
-        let live = Arc::new(Mutex::new(Live {
-            properties: PropertySet::new(),
-            state: ConnState::Connected,
-            error: None,
-            frame: None,
-            rail_initial_execute: Some((0, "notepad.exe".to_owned())),
-            rail: RailLedger::new(1, 1, Some((0, "notepad.exe".to_owned()))),
-            certificate_rejection: Arc::default(),
-        }));
+        let (_, _, live, _) = active_rail_session(false);
         {
             let mut guard = live.lock().expect("session live state poisoned");
+            guard.rail_initial_execute = Some((0, "notepad.exe".to_owned()));
+            guard.rail = RailLedger::new(1, 1, Some((0, "notepad.exe".to_owned())));
             guard.rail.handshake_complete = true;
             guard.rail.desktop_synchronized = true;
             guard
@@ -2714,6 +3549,7 @@ mod tests {
             Arc::clone(&live),
             None,
             Arc::clone(&rail_notify),
+            Arc::default(),
             Arc::new(AtomicU64::new(2)),
         ));
         output_tx
@@ -2750,23 +3586,133 @@ mod tests {
             state: ConnState::Connected,
             error: None,
             frame: None,
+            frame_number: 0,
+            logons: 0,
+            frame_logon: 0,
+            cursor_generation: 0,
+            cursor: PointerState::Default,
+            cursor_closed: false,
+            pending_pointer_position: None,
             rail_initial_execute: None,
             rail: RailLedger::new(1, 1, None),
+            rail_desktop: crate::rail_desktop::RailDesktop::new(1024, 768),
+            #[cfg(feature = "teams")]
+            teams_video: crate::teams_video::TeamsFrames::new((0, 0)),
             certificate_rejection: Arc::default(),
+            session_info: Default::default(),
+            since_reconnecting: None,
         }));
         let rail_notify = Arc::new(tokio::sync::Notify::new());
         *daemon.state.lock().expect("daemon state poisoned") = Some(Session {
+            id: 7,
             input_tx,
             input_db: Database::new(),
             destination: "server.example".to_owned(),
             rail_enabled,
             live: Arc::clone(&live),
             rail_notify: Arc::clone(&rail_notify),
+            frame_notify: Arc::new(tokio::sync::Notify::new()),
             clipboard_file_notify: Arc::new(tokio::sync::Notify::new()),
             operations: OperationManager::new(Arc::clone(&now_endpoint)),
             now_endpoint,
+            #[cfg(windows)]
+            _drive_watcher: None,
         });
         (daemon, input_rx, live, rail_notify)
+    }
+
+    // oracle: mutant a Daemon::status that leaves out the session number
+    #[test]
+    fn status_reports_the_session_number() {
+        let Response::Ok(Payload::Status(status)) = Daemon::with_overlay(PropertySet::new()).status() else {
+            panic!("expected status response");
+        };
+        assert_eq!(status.session_id, None);
+
+        let (daemon, _input_rx, _live, _) = active_rail_session(false);
+        let Response::Ok(Payload::Status(status)) = daemon.status() else {
+            panic!("expected status response");
+        };
+        assert_eq!(status.session_id, Some(7));
+    }
+
+    // oracle: mutant a frame origin that ignores the session number, or changes with each frame of one session
+    #[test]
+    fn frame_origin_follows_the_session() {
+        assert!(
+            Daemon::with_overlay(PropertySet::new())
+                .current_frame_with_origin()
+                .is_none()
+        );
+
+        let (daemon, live) = session_at_frame(1);
+        let (frame, first) = daemon.current_frame_with_origin().expect("a frame");
+        assert_eq!((frame.width, frame.height, first.session_id), (2, 2, 7));
+
+        live.lock().expect("session live state poisoned").frame_number = 2;
+        assert_eq!(daemon.current_frame_with_origin().expect("a frame").1, first);
+
+        daemon
+            .state
+            .lock()
+            .expect("daemon state poisoned")
+            .as_mut()
+            .expect("a session")
+            .id = 8;
+        assert_eq!(daemon.current_frame_with_origin().expect("a frame").1.session_id, 8);
+    }
+
+    // oracle: mutant a fresh logon after a rejected automatic reconnect keeping the frame origin of the logon before
+    // it, an accepted reconnect, which returns to the same desktop, giving a new one, or a frame kept from before a
+    // fresh logon reported as the new desktop's
+    #[tokio::test]
+    async fn frame_origin_changes_with_a_fresh_logon_only() {
+        use ironrdp_client::rdp::RdpOutputEvent;
+
+        let (daemon, live) = session_at_frame(1);
+        let present = || {
+            live.lock().expect("session live state poisoned").present(Frame {
+                width: 2,
+                height: 2,
+                pixels: vec![0; 4],
+            });
+        };
+        let origin = |events: Vec<RdpOutputEvent>| {
+            let (daemon, live) = (&daemon, &live);
+            async move {
+                let _ = session_info_after(daemon, live, events).await;
+                daemon.current_frame_with_origin().expect("a frame").1.logon
+            }
+        };
+        assert_eq!(
+            origin(vec![RdpOutputEvent::Connected]).await,
+            0,
+            "the frame predates the logon"
+        );
+        present();
+        assert_eq!(daemon.current_frame_with_origin().expect("a frame").1.logon, 1);
+        let (response, _decision) = tokio::sync::oneshot::channel();
+        let reconnecting = RdpOutputEvent::AutoReconnecting {
+            disconnect_reason: 0,
+            attempt: 1,
+            maximum_attempts: 3,
+            response,
+        };
+        assert_eq!(origin(vec![reconnecting, RdpOutputEvent::AutoReconnected]).await, 1);
+        present();
+        assert_eq!(daemon.current_frame_with_origin().expect("a frame").1.logon, 1);
+        let (response, _decision) = tokio::sync::oneshot::channel();
+        let reconnecting = RdpOutputEvent::AutoReconnecting {
+            disconnect_reason: 0,
+            attempt: 1,
+            maximum_attempts: 3,
+            response,
+        };
+        // The client sends `Connected` instead of `AutoReconnected` when the server rejected the cookie. Until the new
+        // desktop draws, the frame kept from before is still the old desktop's.
+        assert_eq!(origin(vec![reconnecting, RdpOutputEvent::Connected]).await, 1);
+        present();
+        assert_eq!(daemon.current_frame_with_origin().expect("a frame").1.logon, 2);
     }
 
     #[test]
@@ -2793,6 +3739,68 @@ mod tests {
             live.lock().expect("session live state poisoned").state,
             ConnState::Disconnecting
         );
+    }
+
+    // oracle: mutant echoing a server pointer warp as a move or overriding a later local move
+    #[tokio::test]
+    async fn server_pointer_position_updates_clicks_without_overriding_later_local_moves() {
+        use ironrdp_client::rdp::RdpOutputEvent;
+        use ironrdp_input::{MouseButton, MousePosition};
+        use ironrdp_pdu::input::MousePdu;
+        use ironrdp_pdu::input::mouse::PointerFlags;
+
+        let (daemon, mut receiver, live, rail_notify) = active_rail_session(false);
+        let original = MousePosition { x: 10, y: 20 };
+        assert!(daemon.input(Operation::MouseMove(original)).is_ok());
+        receiver.try_recv().expect("initial local movement");
+        let (output_tx, output_rx) = output_channel(1);
+        let (notification_tx, mut notification_rx) = mpsc::channel(1);
+        let consumer = tokio::spawn(consume_output(
+            output_rx,
+            live,
+            Some(notification_tx),
+            rail_notify,
+            Arc::default(),
+            Arc::new(AtomicU64::new(2)),
+        ));
+        output_tx
+            .send(RdpOutputEvent::PointerPosition { x: 713, y: 338 })
+            .await
+            .unwrap();
+        notification_rx.recv().await.expect("server position consumed");
+        assert!(matches!(receiver.try_recv(), Err(mpsc::error::TryRecvError::Empty)));
+        assert!(daemon.input(Operation::MouseButtonPressed(MouseButton::Left)).is_ok());
+        let RdpInputEvent::FastPath(events) = receiver.try_recv().expect("click after server warp") else {
+            panic!("expected FastPath input");
+        };
+        // oracle: spec MS-RDPBCGR §2.2.9.1.1.4.2
+        assert_eq!(
+            events.as_slice(),
+            [FastPathInputEvent::MouseEvent(MousePdu {
+                flags: PointerFlags::DOWN | PointerFlags::LEFT_BUTTON,
+                number_of_wheel_rotation_units: 0,
+                x_position: 713,
+                y_position: 338,
+            })]
+        );
+
+        assert!(daemon.input(Operation::MouseMove(original)).is_ok());
+        receiver.try_recv().expect("movement back to original position");
+        assert!(daemon.input(Operation::MouseButtonReleased(MouseButton::Left)).is_ok());
+        let RdpInputEvent::FastPath(events) = receiver.try_recv().expect("release after local movement") else {
+            panic!("expected FastPath input");
+        };
+        assert_eq!(
+            events.as_slice(),
+            [FastPathInputEvent::MouseEvent(MousePdu {
+                flags: PointerFlags::LEFT_BUTTON,
+                number_of_wheel_rotation_units: 0,
+                x_position: 10,
+                y_position: 20,
+            })]
+        );
+        drop(output_tx);
+        consumer.await.unwrap();
     }
 
     #[tokio::test]
@@ -2866,6 +3874,20 @@ mod tests {
         assert!(matches!(receiver.try_recv(), Err(mpsc::error::TryRecvError::Empty)));
     }
 
+    // oracle: mutant a negotiator that outlives its session and keeps polling for a closed channel
+    #[tokio::test]
+    async fn the_negotiator_ends_when_the_session_output_ends() {
+        let endpoint = Arc::new(NowEndpoint::new().expect("create NOW endpoint"));
+        let consumer = tokio::spawn(async {});
+
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            negotiate_until_session_ends(endpoint, consumer),
+        )
+        .await
+        .expect("the negotiator must end with the session's output consumer");
+    }
+
     #[tokio::test]
     async fn rail_wait_ignores_non_rail_output_until_evidence_arrives() {
         let (daemon, _, live, rail_notify) = active_rail_session(true);
@@ -2876,6 +3898,7 @@ mod tests {
             live,
             None,
             rail_notify,
+            Arc::default(),
             Arc::new(AtomicU64::new(2)),
         ));
         output_tx
@@ -2949,6 +3972,48 @@ mod tests {
         ));
     }
 
+    // oracle: mutant a new handshake inherits desktop synchronization from the previous shell.
+    #[tokio::test]
+    async fn rail_reinitialization_clears_previous_desktop_synchronization() {
+        use ironrdp_client::rdp::RdpOutputEvent;
+
+        let (daemon, _, live, rail_notify) = active_rail_session(true);
+        let (output_tx, output_rx) = output_channel(3);
+        for event in [
+            RdpOutputEvent::RailHandshake {
+                handshake_ex_flags: None,
+                initialization_message_count: 8,
+                queued_execute_count: 0,
+            },
+            RdpOutputEvent::RailDesktopSynchronized {
+                released_execute_count: 0,
+            },
+            RdpOutputEvent::RailHandshake {
+                handshake_ex_flags: None,
+                initialization_message_count: 8,
+                queued_execute_count: 0,
+            },
+        ] {
+            output_tx.send(event).await.expect("send RAIL output");
+        }
+        drop(output_tx);
+        consume_output(
+            output_rx,
+            live,
+            None,
+            rail_notify,
+            Arc::default(),
+            Arc::new(AtomicU64::new(2)),
+        )
+        .await;
+
+        assert!(matches!(
+            daemon.handle(Request::RailStatus).await.response(),
+            Response::Ok(Payload::RailStatus(status))
+                if status.handshake_complete && !status.desktop_synchronized
+        ));
+    }
+
     #[tokio::test]
     async fn rail_cursors_resume_after_resize_generation_resets() {
         let (daemon, _, live, _) = active_rail_session(true);
@@ -2995,6 +4060,7 @@ mod tests {
             Arc::clone(&live),
             None,
             rail_notify,
+            Arc::default(),
             Arc::new(AtomicU64::new(2)),
         ));
 
@@ -3064,6 +4130,7 @@ mod tests {
             Arc::clone(&live),
             None,
             rail_notify,
+            Arc::default(),
             Arc::new(AtomicU64::new(2)),
         ));
 
@@ -3125,6 +4192,7 @@ mod tests {
             live,
             None,
             rail_notify,
+            Arc::default(),
             Arc::new(AtomicU64::new(2)),
         ));
         output_tx
@@ -3173,6 +4241,7 @@ mod tests {
             live,
             None,
             rail_notify,
+            Arc::default(),
             Arc::new(AtomicU64::new(2)),
         ));
         output_tx
@@ -3210,6 +4279,7 @@ mod tests {
             live,
             None,
             rail_notify,
+            Arc::default(),
             Arc::new(AtomicU64::new(2)),
         ));
         output_tx
@@ -3233,6 +4303,411 @@ mod tests {
             message,
             "[read frame] custom error, caused by: [decode transport] custom error, caused by: connection reset"
         );
+    }
+
+    /// A 2 x 2 red RemoteApp window surface for window 1.
+    fn red_window_surface() -> ironrdp_client::rdp::RdpOutputEvent {
+        let region = ironrdp_pdu::geometry::ExclusiveRectangle {
+            left: 0,
+            top: 0,
+            right: 2,
+            bottom: 2,
+        };
+        ironrdp_client::rdp::RdpOutputEvent::WindowSurfaceUpdates(vec![ironrdp_egfx::compositor::WindowUpdate::new(
+            1,
+            2,
+            2,
+            region,
+            [0xFF, 0x00, 0x00, 0xFF].repeat(4),
+        )])
+    }
+
+    /// Feeds `events` to the output consumer of a fresh session and returns the frame it ends with.
+    async fn frame_after(events: Vec<ironrdp_client::rdp::RdpOutputEvent>) -> Frame {
+        let (_daemon, _input_rx, live, rail_notify) = active_rail_session(false);
+        let (output_tx, output_rx) = output_channel(16);
+        for event in events {
+            output_tx.send(event).await.expect("queue output event");
+        }
+        drop(output_tx);
+        consume_output(
+            output_rx,
+            Arc::clone(&live),
+            None,
+            rail_notify,
+            Arc::new(tokio::sync::Notify::new()),
+            Arc::new(AtomicU64::new(2)),
+        )
+        .await;
+        let mut guard = live.lock().expect("session live state poisoned");
+        guard.frame.take().expect("a frame")
+    }
+
+    fn desktop_image() -> ironrdp_client::rdp::RdpOutputEvent {
+        let side = core::num::NonZeroU16::new(2).expect("nonzero frame side");
+        ironrdp_client::rdp::RdpOutputEvent::Image {
+            buffer: vec![0x0012_3456; 4],
+            width: side,
+            height: side,
+        }
+    }
+
+    // oracle: mutant a daemon that keeps composing RemoteApp windows from before a fresh connection
+    #[tokio::test]
+    async fn a_fresh_connection_presents_its_desktop_image_again() {
+        use ironrdp_client::rdp::{DisplayResizeFallbackReason, RdpOutputEvent};
+
+        let rejected_reconnect = || {
+            let (response, _decision) = tokio::sync::oneshot::channel();
+            vec![
+                RdpOutputEvent::AutoReconnecting {
+                    disconnect_reason: 0,
+                    attempt: 1,
+                    maximum_attempts: 3,
+                    response,
+                },
+                RdpOutputEvent::Connected,
+            ]
+        };
+        let boundaries = [
+            vec![RdpOutputEvent::ServerRedirected {
+                target: "target.example:3389".to_owned(),
+            }],
+            vec![RdpOutputEvent::DisplayResizeFallback(
+                DisplayResizeFallbackReason::CapabilitiesTimedOut,
+            )],
+            rejected_reconnect(),
+        ];
+        for boundary in boundaries {
+            let mut events = vec![red_window_surface()];
+            events.extend(boundary);
+            events.push(desktop_image());
+
+            let frame = frame_after(events).await;
+
+            assert_eq!(frame.pixels, [0x0012_3456; 4]);
+        }
+
+        // A resumed session keeps its windows, which the server presents again.
+        let (response, _decision) = tokio::sync::oneshot::channel();
+        let frame = frame_after(vec![
+            red_window_surface(),
+            RdpOutputEvent::AutoReconnecting {
+                disconnect_reason: 0,
+                attempt: 1,
+                maximum_attempts: 3,
+                response,
+            },
+            RdpOutputEvent::AutoReconnected,
+            desktop_image(),
+        ])
+        .await;
+        assert_eq!(frame.pixels, [0x00FF_0000; 4]);
+    }
+
+    // oracle: mutant a daemon that sizes the composed RemoteApp desktop only from desktop images
+    #[tokio::test]
+    async fn the_composed_desktop_follows_the_session_desktop_size() {
+        let frame = frame_after(vec![
+            red_window_surface(),
+            ironrdp_client::rdp::RdpOutputEvent::DesktopSize(ironrdp_connector::DesktopSize { width: 3, height: 2 }),
+        ])
+        .await;
+
+        assert_eq!((frame.width, frame.height), (3, 2));
+        assert_eq!(frame.pixels, [0x00FF_0000, 0x00FF_0000, 0, 0x00FF_0000, 0x00FF_0000, 0]);
+    }
+
+    fn frame_event() -> ironrdp_client::rdp::RdpOutputEvent {
+        let side = core::num::NonZeroU16::new(2).expect("nonzero frame side");
+        ironrdp_client::rdp::RdpOutputEvent::Image {
+            buffer: vec![0; 4],
+            width: side,
+            height: side,
+        }
+    }
+
+    async fn frame_status(wait: impl Future<Output = Response>) -> crate::ipc::StatusInfo {
+        let response = tokio::time::timeout(Duration::from_secs(1), wait)
+            .await
+            .expect("frame wait returns");
+        let Response::Ok(Payload::Status(status)) = response else {
+            panic!("expected status response");
+        };
+        status
+    }
+
+    async fn frame_wait_error(wait: impl Future<Output = Response>) -> crate::ipc::AgentError {
+        let response = tokio::time::timeout(Duration::from_secs(1), wait)
+            .await
+            .expect("frame wait returns");
+        let Response::Err(error) = response else {
+            panic!("expected error response");
+        };
+        error
+    }
+
+    /// Starts the output consumer for the daemon's session the way `connect` does.
+    fn spawn_session_consumer(daemon: &Daemon, output_rx: OutputEventReceiver) -> tokio::task::JoinHandle<()> {
+        let guard = daemon.state.lock().expect("daemon state poisoned");
+        let session = guard.as_ref().expect("active session");
+        spawn_output_consumer(session, output_rx, None, Arc::new(AtomicU64::new(2)))
+    }
+
+    fn session_at_frame(frame_number: u64) -> (Daemon, Arc<Mutex<Live>>) {
+        let (daemon, _, live, _) = active_rail_session(false);
+        let mut guard = live.lock().expect("session live state poisoned");
+        guard.frame = Some(Frame {
+            width: 2,
+            height: 2,
+            pixels: vec![0; 4],
+        });
+        guard.frame_number = frame_number;
+        drop(guard);
+        (daemon, live)
+    }
+
+    // oracle: mutant an output consumer that counts a frame without storing it, or stores one without counting it
+    #[tokio::test]
+    async fn frame_and_frame_number_change_together() {
+        let (daemon, _, live, _) = active_rail_session(false);
+        let (output_tx, output_rx) = output_channel(1);
+        let consumer = spawn_session_consumer(&daemon, output_rx);
+        let pointer_move = || ironrdp_client::rdp::RdpOutputEvent::PointerPosition { x: 713, y: 338 };
+        let frame_state = || {
+            let guard = live.lock().expect("session live state poisoned");
+            (guard.frame.is_some(), guard.frame_number)
+        };
+        assert_eq!(frame_state(), (false, 0));
+
+        // Each wait returns only once the consumer has handled its frame and the pointer move sent before it.
+        for expected in 1..=2 {
+            output_tx.send(pointer_move()).await.expect("send pointer move");
+            output_tx.send(frame_event()).await.expect("send frame");
+            frame_status(daemon.wait_frame(expected - 1, 60_000)).await;
+            assert_eq!(frame_state(), (true, expected));
+        }
+
+        output_tx.send(pointer_move()).await.expect("send pointer move");
+        drop(output_tx);
+        consumer.await.expect("consume output");
+        assert_eq!(frame_state(), (true, 2));
+    }
+
+    // oracle: mutant an output consumer that stores a frame without counting it or waking frame waiters
+    // oracle: mutant an output consumer that counts a non-frame event (a pointer move) as a frame
+    // oracle: mutant a session whose output consumer signals a wake-up handle other than the session's
+    #[tokio::test]
+    async fn wait_frame_returns_the_next_frame_with_its_number() {
+        let (daemon, ..) = active_rail_session(false);
+        let (output_tx, output_rx) = output_channel(1);
+        let consumer = spawn_session_consumer(&daemon, output_rx);
+
+        // Each wait's timeout is far beyond the second `frame_status` allows, so only the frame can end it in time.
+        let mut wait = Box::pin(daemon.wait_frame(0, 60_000));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(25), wait.as_mut())
+                .await
+                .is_err()
+        );
+
+        output_tx.send(frame_event()).await.expect("send frame");
+        let status = frame_status(wait).await;
+        assert_eq!(status.frame_number, Some(1));
+        assert_eq!((status.width, status.height), (Some(2), Some(2)));
+
+        let mut wait = Box::pin(daemon.wait_frame(1, 60_000));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(25), wait.as_mut())
+                .await
+                .is_err()
+        );
+
+        // A pointer move changes live state but isn't a frame, so the wait goes on.
+        output_tx
+            .send(ironrdp_client::rdp::RdpOutputEvent::PointerPosition { x: 713, y: 338 })
+            .await
+            .expect("send pointer move");
+        assert!(
+            tokio::time::timeout(Duration::from_millis(25), wait.as_mut())
+                .await
+                .is_err()
+        );
+
+        output_tx.send(frame_event()).await.expect("send second frame");
+        let status = frame_status(wait).await;
+        assert_eq!(status.frame_number, Some(2));
+
+        drop(output_tx);
+        consumer.await.expect("consume output");
+    }
+
+    // oracle: mutant a frame wait that misses a frame that arrived between the caller's status and its wait
+    #[tokio::test]
+    async fn wait_frame_returns_at_once_for_a_frame_that_already_arrived() {
+        let (daemon, _) = session_at_frame(5);
+
+        let status = frame_status(daemon.wait_frame(4, 60_000)).await;
+        assert_eq!(status.frame_number, Some(5));
+    }
+
+    // oracle: mutant a frame wait that applies a zero timeout before checking for the frame
+    #[tokio::test]
+    async fn wait_frame_without_a_timeout_returns_a_frame_that_already_arrived() {
+        let (daemon, _) = session_at_frame(5);
+
+        let status = frame_status(daemon.wait_frame(4, 0)).await;
+        assert_eq!(status.frame_number, Some(5));
+    }
+
+    // oracle: mutant a frame wait that checks the session's end before the frame
+    #[tokio::test]
+    async fn wait_frame_returns_a_frame_that_arrived_before_the_session_ended() {
+        let (daemon, live) = session_at_frame(5);
+        live.lock().expect("session live state poisoned").state = ConnState::Disconnected;
+
+        let status = frame_status(daemon.wait_frame(4, 60_000)).await;
+        assert_eq!(status.frame_number, Some(5));
+    }
+
+    // oracle: mutant a frame wait whose timeout reads as success, so a caller takes it for the frame
+    #[tokio::test]
+    async fn wait_frame_fails_when_no_newer_frame_arrives_in_time() {
+        let (daemon, _) = session_at_frame(5);
+
+        let started = tokio::time::Instant::now();
+        let error = frame_wait_error(daemon.wait_frame(5, 50)).await;
+        assert!(Duration::from_millis(50) <= started.elapsed());
+        assert_eq!(error.category, AgentErrorCategory::Unavailable);
+        assert!(error.message.contains("timed out"), "{}", error.message);
+    }
+
+    // oracle: mutant a request dispatch that doesn't forward `after_frame` to the wait
+    #[tokio::test]
+    async fn wait_frame_request_forwards_after_frame() {
+        let (daemon, _) = session_at_frame(5);
+
+        // A dispatch that dropped `after_frame` would take frame 5 as newer and return it.
+        let request = Request::WaitFrame {
+            after_frame: 5,
+            timeout_ms: 0,
+        };
+        let error = frame_wait_error(async { daemon.handle(request).await.response().clone() }).await;
+        assert_eq!(error.category, AgentErrorCategory::Unavailable);
+        assert!(error.message.contains("timed out"), "{}", error.message);
+    }
+
+    // oracle: mutant a frame wait woken only by frames, or one that reports the end of the session as success
+    #[tokio::test]
+    async fn wait_frame_fails_when_the_session_ends() {
+        let (daemon, ..) = active_rail_session(false);
+        let (output_tx, output_rx) = output_channel(1);
+        let consumer = spawn_session_consumer(&daemon, output_rx);
+
+        let mut wait = Box::pin(daemon.wait_frame(0, 60_000));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(25), wait.as_mut())
+                .await
+                .is_err()
+        );
+
+        drop(output_tx);
+        let error = frame_wait_error(wait).await;
+        assert_eq!(error.category, AgentErrorCategory::Unavailable);
+        assert!(error.message.contains("session ended"), "{}", error.message);
+
+        consumer.await.expect("consume output");
+    }
+
+    // oracle: mutant a frame wait with no upper bound on its timeout
+    // oracle: mutant a request dispatch that doesn't forward the timeout to the wait
+    #[tokio::test]
+    async fn wait_frame_rejects_a_timeout_over_the_cap() {
+        let (daemon, ..) = active_rail_session(false);
+        let request = Request::WaitFrame {
+            after_frame: 0,
+            timeout_ms: 60_001,
+        };
+        assert!(matches!(
+            daemon.handle(request).await.response(),
+            Response::Err(error) if error.category == AgentErrorCategory::InvalidRequest
+        ));
+    }
+
+    // oracle: mutant a RAIL wait with no upper bound on its timeout
+    // oracle: mutant a request dispatch that doesn't forward the RAIL wait's timeout
+    #[tokio::test]
+    async fn rail_wait_rejects_a_timeout_over_the_cap() {
+        let (daemon, ..) = active_rail_session(false);
+        let request = Request::RailWait {
+            after_sequence: None,
+            timeout_ms: 60_001,
+        };
+        assert!(matches!(
+            daemon.handle(request).await.response(),
+            Response::Err(error) if error.category == AgentErrorCategory::InvalidRequest
+        ));
+    }
+
+    // oracle: mutant a RAIL wait that rejects a timeout at the cap
+    #[tokio::test]
+    async fn rail_wait_accepts_a_timeout_at_the_cap() {
+        let (daemon, _, live, _) = active_rail_session(false);
+        // An event is already recorded, so a wait that accepts the timeout answers at once.
+        live.lock()
+            .expect("session live state poisoned")
+            .rail
+            .record(RailEventKind::WindowingOrders { byte_count: 1 });
+        let request = Request::RailWait {
+            after_sequence: None,
+            timeout_ms: 60_000,
+        };
+        assert!(matches!(
+            daemon.handle(request).await.response(),
+            Response::Ok(Payload::RailEvents(_))
+        ));
+    }
+
+    // oracle: mutant a frame wait that waits with no session
+    #[tokio::test]
+    async fn wait_frame_without_a_session_is_unavailable() {
+        let daemon = Daemon::with_overlay(PropertySet::new());
+        // The wait asks for far longer than `frame_wait_error` allows, so only an immediate answer passes.
+        let error = frame_wait_error(daemon.wait_frame(0, 60_000)).await;
+        assert_eq!(error.category, AgentErrorCategory::Unavailable);
+    }
+
+    // oracle: mutant a status message that drops the host's Set Error Info description, which `ironrdp-agent session logoff` relies on
+    #[tokio::test]
+    async fn terminated_status_embeds_the_host_disconnect_description() {
+        use ironrdp_pdu::rdp::server_error_info::{ErrorInfo, ProtocolIndependentCode};
+
+        let (daemon, _, live, rail_notify) = active_rail_session(false);
+        let (output_tx, output_rx) = output_channel(1);
+        let consumer = tokio::spawn(consume_output(
+            output_rx,
+            live,
+            None,
+            rail_notify,
+            Arc::default(),
+            Arc::new(AtomicU64::new(2)),
+        ));
+        let description = ErrorInfo::ProtocolIndependentCode(ProtocolIndependentCode::LogoffByUser).description();
+        output_tx
+            .send(ironrdp_client::rdp::RdpOutputEvent::Terminated(Ok(
+                ironrdp_session::GracefulDisconnectReason::Other(description.clone()),
+            )))
+            .await
+            .expect("send graceful termination");
+        drop(output_tx);
+        consumer.await.expect("consume output");
+
+        let Response::Ok(Payload::Status(status)) = daemon.status() else {
+            panic!("expected status response");
+        };
+        assert_eq!(status.state, ConnState::Disconnected);
+        let message = status.message.expect("graceful termination message");
+        assert!(message.contains(&description), "{message}");
     }
 
     #[test]
@@ -3296,11 +4771,111 @@ mod tests {
         assert!(matches!(input_rx.try_recv(), Err(mpsc::error::TryRecvError::Empty)));
     }
 
+    // oracle: mutant window control that skips validation or sends a different RAIL PDU
+    #[test]
+    fn rail_window_control_sends_only_for_announced_windows() {
+        use ironrdp_client::rail::RailInputEvent;
+        use ironrdp_pdu::window::{WindowOrder, WindowOrderBody, WindowingOrder};
+        use ironrdp_rail::pdu::{ActivatePdu, Rectangle as RailRectangle, SystemCommand, WindowMovePdu};
+
+        let (daemon, mut input_rx, live, _) = active_rail_session(true);
+        {
+            let mut live = live.lock().expect("session live state poisoned");
+            live.rail.handshake_complete = true;
+            live.rail_desktop.apply_orders(&[WindowingOrder::Window(WindowOrder {
+                window_id: 5,
+                is_new: true,
+                body: WindowOrderBody::State(Box::default()),
+            })]);
+        }
+        assert!(matches!(
+            daemon.rail_windows(),
+            Response::Ok(Payload::RailWindows(list))
+                if list.generation == 1 && list.windows.len() == 1 && list.windows[0].window_id == 5
+        ));
+        let control = |window_id, action| daemon.rail_window_control(RailWindowControlRequest { window_id, action });
+
+        assert!(matches!(
+            control(6, RailWindowAction::Activate),
+            Response::Err(error) if error.message == "unknown RAIL window 0x00000006"
+        ));
+        assert!(matches!(
+            control(5, RailWindowAction::SystemCommand(0x1234)),
+            Response::Err(error) if error.category == AgentErrorCategory::InvalidRequest
+        ));
+        assert!(matches!(
+            control(
+                5,
+                RailWindowAction::Move {
+                    left: 100,
+                    top: 10,
+                    right: 100,
+                    bottom: 50,
+                }
+            ),
+            Response::Err(error) if error.category == AgentErrorCategory::InvalidRequest
+        ));
+        assert!(matches!(
+            control(
+                5,
+                RailWindowAction::Move {
+                    left: 10,
+                    top: 50,
+                    right: 100,
+                    bottom: 20,
+                }
+            ),
+            Response::Err(error) if error.category == AgentErrorCategory::InvalidRequest
+        ));
+        assert!(matches!(input_rx.try_recv(), Err(mpsc::error::TryRecvError::Empty)));
+
+        assert_eq!(control(5, RailWindowAction::Activate), Response::ok());
+        assert!(matches!(
+            input_rx.try_recv(),
+            Ok(RdpInputEvent::Rail(RailInputEvent::Activate(ActivatePdu {
+                window_id: 5,
+                enabled: true,
+            })))
+        ));
+
+        assert_eq!(
+            control(
+                5,
+                RailWindowAction::Move {
+                    left: -10,
+                    top: 20,
+                    right: 300,
+                    bottom: 400,
+                }
+            ),
+            Response::ok()
+        );
+        assert!(matches!(
+            input_rx.try_recv(),
+            Ok(RdpInputEvent::Rail(RailInputEvent::WindowMove(WindowMovePdu {
+                window_id: 5,
+                rectangle: RailRectangle {
+                    left: -10,
+                    top: 20,
+                    right: 300,
+                    bottom: 400,
+                },
+            })))
+        ));
+
+        assert_eq!(control(5, RailWindowAction::SystemCommand(0xF060)), Response::ok());
+        assert!(matches!(
+            input_rx.try_recv(),
+            Ok(RdpInputEvent::Rail(RailInputEvent::SystemCommand(pdu)))
+                if pdu.window_id == 5 && pdu.command == SystemCommand::Close
+        ));
+    }
+
     #[test]
     fn resize_without_session_reports_no_active_session() {
         let daemon = Daemon::with_overlay(PropertySet::new());
 
-        assert_eq!(daemon.try_resize(1024, 768), Err(ResizeError::NoSession));
+        assert_eq!(daemon.try_resize(1024, 768, 100), Err(ResizeError::NoSession));
         assert!(matches!(daemon.resize(1024, 768), Response::Err(error) if error.message == "no active session"));
     }
 
@@ -3356,6 +4931,20 @@ mod tests {
                 if error.message
                     == "missing required fields: server address, username, password, gateway username, gateway password"
         ));
+    }
+
+    #[tokio::test]
+    async fn avd_entra_property_set_builds_without_known_certificates_callback_conflict() {
+        let daemon = Daemon::with_overlay(PropertySet::new());
+        let mut properties = PropertySet::new();
+        properties.insert("full address", "rdgateway-r1.wvd.microsoft.com");
+        properties.set_gateway_hostname("127.0.0.1:1");
+        properties.set_gateway_usage_method(GatewayUsageMethod::UseAlways);
+        properties.insert("gatewaybrokeringtype", 1i64);
+        properties.insert("enablerdsaadauth", 1i64);
+
+        assert!(matches!(daemon.connect(properties, None), Response::Ok(_)));
+        let _ = daemon.disconnect();
     }
 
     #[test]
@@ -3448,6 +5037,122 @@ mod tests {
         assert!(RdpdrDriveConfig::new(PathBuf::from(r"C:\"), "Data".to_owned()).is_ok());
     }
 
+    // oracle: mutant accepting an invalid download destination at daemon startup.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn download_directory_is_validated_at_daemon_startup() {
+        for path in [
+            PathBuf::new(),
+            PathBuf::from("relative"),
+            PathBuf::from("/nonexistent-ircef-download-directory"),
+            PathBuf::from("Cargo.toml"),
+        ] {
+            assert!(
+                Daemon::with_options(
+                    PropertySet::new(),
+                    DaemonOptions::default().with_rdpdr_download_dir(Some(path)),
+                )
+                .is_err()
+            );
+        }
+        let directory = std::env::current_dir().expect("directory");
+        let daemon = Daemon::with_options(
+            PropertySet::new(),
+            DaemonOptions::default().with_rdpdr_download_dir(Some(directory)),
+        )
+        .expect("valid download directory");
+        use ironrdp_client::rdp::RdpdrBackendFactory as _;
+        let product = daemon
+            .download_backend_factory
+            .as_ref()
+            .expect("factory")
+            .build_rdpdr_backend()
+            .expect("backend");
+        assert_eq!(product.initial_drives().len(), 1);
+        assert_eq!(product.initial_drives()[0].name(), "DL");
+    }
+
+    // oracle: mutant rejecting an explicitly configured Windows download directory.
+    #[cfg(windows)]
+    #[test]
+    fn windows_download_directory_can_be_configured_at_daemon_startup() {
+        let directory = std::env::temp_dir();
+        Daemon::with_options(
+            PropertySet::new(),
+            DaemonOptions::default().with_rdpdr_download_dir(Some(directory)),
+        )
+        .expect("valid Windows download directory");
+    }
+
+    // oracle: mutant a guard that lets smartcard, printer, port or drive redirection through, or one compiled only on
+    // Windows, so macOS and Linux log and ignore those requests. Keeping `DL` the only redirected device is this
+    // daemon's isolation policy (README "Download directory"), which MS-RDPEFS leaves to the client.
+    #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn download_connections_reject_other_device_redirection() {
+        #[cfg(windows)]
+        let directory = std::env::temp_dir();
+        #[cfg(not(windows))]
+        let directory = std::env::current_dir().expect("directory");
+        let daemon = Daemon::with_options(
+            PropertySet::new(),
+            DaemonOptions::default().with_rdpdr_download_dir(Some(directory)),
+        )
+        .expect("valid download directory");
+        let mut properties = PropertySet::new();
+        properties.insert("full address", "127.0.0.1:3389");
+        properties.insert("username", "alice");
+        properties.set_clear_text_password("secret");
+        assert!(daemon.prepare_connect(properties.clone()).is_ok());
+
+        let mut printers = properties.clone();
+        printers.set_redirect_printers(true);
+        let mut ports = properties.clone();
+        ports.set_redirect_com_ports(true);
+        let mut smartcard = properties.clone();
+        smartcard.set_enable_smartcard(true);
+        let mut drives = properties;
+        drives.set_drives_to_redirect("*");
+        for (case, requested) in [
+            ("smartcard", smartcard),
+            ("printer", printers),
+            ("port", ports),
+            ("drive", drives),
+        ] {
+            assert!(
+                daemon.prepare_connect(requested).is_err(),
+                "{case} redirection must be refused"
+            );
+        }
+    }
+
+    // oracle: mutant combining a download directory with startup drives; checked before the directory is opened.
+    #[cfg(windows)]
+    #[test]
+    fn download_directory_rejects_startup_drives() {
+        let drive = RdpdrDriveConfig::new(system_volume_root(), "System".to_owned()).expect("valid drive");
+        let options = DaemonOptions::default()
+            .with_rdpdr_download_dir(Some(PathBuf::from(r"Z:\not-opened")))
+            .with_rdpdr_drives(vec![drive]);
+        let error = Daemon::with_options(PropertySet::new(), options)
+            .err()
+            .expect("drives refused");
+        assert_eq!(error.to_string(), DOWNLOAD_COMBINATION_ERROR);
+    }
+
+    // oracle: mutant combining a download directory with startup smartcard redirection; checked before the directory
+    // is opened.
+    #[test]
+    fn download_directory_rejects_startup_smartcard() {
+        let options = DaemonOptions::default()
+            .with_rdpdr_download_dir(Some(std::env::current_dir().expect("directory").join("not-opened")))
+            .with_smartcard(true);
+        let error = Daemon::with_options(PropertySet::new(), options)
+            .err()
+            .expect("smartcard refused");
+        assert_eq!(error.to_string(), DOWNLOAD_COMBINATION_ERROR);
+    }
+
     #[cfg(windows)]
     fn system_volume_root() -> PathBuf {
         let system_drive = std::env::var("SystemDrive").expect("SystemDrive is set on Windows");
@@ -3492,16 +5197,64 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn resolve_rdpdr_factory_creates_smartcard_only_on_demand() {
-        let factory = super::resolve_rdpdr_factory(None, true)
+        let factory = super::resolve_rdpdr_factory(None, true, false, false)
             .expect("smartcard-only factory")
             .expect("factory present");
         assert!(factory.smartcard());
+        assert!(!factory.default_printer());
         assert!(factory.initial_drives().is_empty());
-        assert!(super::resolve_rdpdr_factory(None, false).expect("no factory").is_none());
         assert!(
-            super::resolve_rdpdr_factory(Some(&factory), false)
+            super::resolve_rdpdr_factory(None, false, false, false)
+                .expect("no factory")
+                .is_none()
+        );
+        assert!(
+            super::resolve_rdpdr_factory(Some(&factory), false, false, false)
                 .expect("disable smartcard-only")
                 .is_none()
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn resolve_rdpdr_factory_creates_printer_only_on_demand() {
+        let factory = super::resolve_rdpdr_factory(None, false, true, false)
+            .expect("printer-only factory")
+            .expect("factory present");
+        assert!(factory.default_printer());
+        assert!(!factory.smartcard());
+        assert!(factory.initial_drives().is_empty());
+        assert!(
+            super::resolve_rdpdr_factory(Some(&factory), false, false, false)
+                .expect("disable printer-only")
+                .is_none()
+        );
+        assert!(
+            !super::resolve_rdpdr_factory(Some(&factory), true, false, false)
+                .expect("smartcard without printer")
+                .expect("factory present")
+                .default_printer()
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn resolve_rdpdr_factory_creates_port_only_on_demand() {
+        let factory = super::resolve_rdpdr_factory(None, false, false, true)
+            .expect("port-only factory")
+            .expect("factory present");
+        assert_eq!(
+            factory.port_redirection(),
+            &ironrdp_rdpdr_native::WindowsPortRedirection::all()
+        );
+        assert!(!factory.smartcard());
+        assert!(!factory.default_printer());
+        assert!(
+            !super::resolve_rdpdr_factory(Some(&factory), true, false, false)
+                .expect("smartcard without ports")
+                .expect("factory present")
+                .port_redirection()
+                .is_enabled()
         );
     }
 
@@ -3746,5 +5499,735 @@ mod tests {
             response,
             Response::Err(err) if err.message.contains("timed out")
         ));
+    }
+
+    /// Feeds `events` through the output consumer and returns what the daemon then reports about the session.
+    async fn session_info_after(
+        daemon: &Daemon,
+        live: &Arc<Mutex<Live>>,
+        events: Vec<ironrdp_client::rdp::RdpOutputEvent>,
+    ) -> crate::ipc::SessionInfo {
+        let (output_tx, output_rx) = output_channel(events.len().max(1));
+        for event in events {
+            output_tx.send(event).await.expect("send output event");
+        }
+        drop(output_tx);
+        consume_output(
+            output_rx,
+            Arc::clone(live),
+            None,
+            Arc::new(tokio::sync::Notify::new()),
+            Arc::new(tokio::sync::Notify::new()),
+            Arc::new(AtomicU64::new(2)),
+        )
+        .await;
+        let Response::Ok(Payload::SessionInfo(info)) = daemon.session_info() else {
+            panic!("expected session info response");
+        };
+        info
+    }
+
+    // oracle: mutant an output consumer that drops a fact the server reported, or keeps one across a redirection
+    // oracle: mutant an output consumer that keeps the first report of a fact rather than the latest
+    #[tokio::test]
+    async fn session_info_reports_what_the_server_sent_until_a_redirection() {
+        use ironrdp_client::rdp::RdpOutputEvent;
+        use ironrdp_pdu::gcc::{Monitor, MonitorFlags};
+        use ironrdp_pdu::rdp::session_info::{
+            LogonErrorNotificationData, LogonErrorNotificationDataErrorCode, LogonErrorNotificationType,
+            LogonErrorsInfo,
+        };
+
+        use crate::ipc::{LogonErrorInfo, MonitorInfo, NetworkCharacteristicsInfo, SessionInfo};
+
+        let (daemon, _, live, _) = active_rail_session(false);
+        assert_eq!(
+            session_info_after(&daemon, &live, Vec::new()).await,
+            SessionInfo::default()
+        );
+
+        let reported = session_info_after(
+            &daemon,
+            &live,
+            vec![
+                RdpOutputEvent::RemoteSessionId(2),
+                RdpOutputEvent::LoginComplete,
+                RdpOutputEvent::NetworkCharacteristics {
+                    base_rtt_ms: Some(3),
+                    bandwidth_kbps: None,
+                    average_rtt_ms: 4,
+                },
+                RdpOutputEvent::MonitorLayout(vec![
+                    Monitor {
+                        left: 0,
+                        top: 0,
+                        right: 1919,
+                        bottom: 1079,
+                        flags: MonitorFlags::PRIMARY,
+                    },
+                    Monitor {
+                        left: -1280,
+                        top: 0,
+                        right: -1,
+                        bottom: 1023,
+                        flags: MonitorFlags::empty(),
+                    },
+                ]),
+                RdpOutputEvent::LogonError(LogonErrorsInfo {
+                    error_type: LogonErrorNotificationType::NtStatus(0xC000_006D),
+                    error_data: LogonErrorNotificationData::ErrorCode(LogonErrorNotificationDataErrorCode::FailedOther),
+                }),
+            ],
+        )
+        .await;
+        assert_eq!(
+            reported,
+            SessionInfo {
+                remote_session_id: Some(2),
+                logon_complete: true,
+                network: Some(NetworkCharacteristicsInfo {
+                    base_rtt_ms: Some(3),
+                    bandwidth_kbps: None,
+                    average_rtt_ms: 4,
+                }),
+                monitors: vec![
+                    MonitorInfo {
+                        left: 0,
+                        top: 0,
+                        right: 1919,
+                        bottom: 1079,
+                        primary: true,
+                    },
+                    MonitorInfo {
+                        left: -1280,
+                        top: 0,
+                        right: -1,
+                        bottom: 1023,
+                        primary: false,
+                    },
+                ],
+                // oracle: spec MS-RDPBCGR §2.2.10.1.1.4.1.1
+                logon_error: Some(LogonErrorInfo {
+                    notification_type: 0xC000_006D,
+                    notification_data: 0x0000_0002, // LOGON_FAILED_OTHER
+                }),
+            }
+        );
+
+        // A fact the server reports again replaces the earlier report.
+        let rereported = session_info_after(
+            &daemon,
+            &live,
+            vec![
+                RdpOutputEvent::NetworkCharacteristics {
+                    base_rtt_ms: None,
+                    bandwidth_kbps: Some(10_000),
+                    average_rtt_ms: 7,
+                },
+                RdpOutputEvent::MonitorLayout(vec![Monitor {
+                    left: 0,
+                    top: 0,
+                    right: 1279,
+                    bottom: 1023,
+                    flags: MonitorFlags::PRIMARY,
+                }]),
+                RdpOutputEvent::LogonError(LogonErrorsInfo {
+                    error_type: LogonErrorNotificationType::SessionTerminate,
+                    error_data: LogonErrorNotificationData::SessionId(2),
+                }),
+            ],
+        )
+        .await;
+        assert_eq!(
+            rereported,
+            SessionInfo {
+                remote_session_id: Some(2),
+                logon_complete: true,
+                // The second result leaves out the base RTT, so the one the first reported still stands.
+                network: Some(NetworkCharacteristicsInfo {
+                    base_rtt_ms: Some(3),
+                    bandwidth_kbps: Some(10_000),
+                    average_rtt_ms: 7,
+                }),
+                monitors: vec![MonitorInfo {
+                    left: 0,
+                    top: 0,
+                    right: 1279,
+                    bottom: 1023,
+                    primary: true,
+                }],
+                // oracle: spec MS-RDPBCGR §2.2.10.1.1.4.1.1
+                logon_error: Some(LogonErrorInfo {
+                    notification_type: 0xFFFF_FFFD, // LOGON_MSG_SESSION_TERMINATE
+                    notification_data: 2,
+                }),
+            }
+        );
+
+        let redirected = session_info_after(
+            &daemon,
+            &live,
+            vec![RdpOutputEvent::ServerRedirected {
+                target: "target.example:3389".to_owned(),
+            }],
+        )
+        .await;
+        assert_eq!(redirected, SessionInfo::default());
+    }
+
+    // oracle: mutant an output consumer that clears the session facts on an automatic reconnect
+    #[tokio::test]
+    async fn session_info_survives_an_auto_reconnect() {
+        use ironrdp_client::rdp::RdpOutputEvent;
+
+        let (daemon, _, live, _) = active_rail_session(false);
+        let reported = session_info_after(
+            &daemon,
+            &live,
+            vec![RdpOutputEvent::RemoteSessionId(2), RdpOutputEvent::LoginComplete],
+        )
+        .await;
+        assert_eq!(reported.remote_session_id, Some(2));
+
+        let (response, _decision) = tokio::sync::oneshot::channel();
+        let reconnected = session_info_after(
+            &daemon,
+            &live,
+            vec![
+                RdpOutputEvent::AutoReconnecting {
+                    disconnect_reason: 0,
+                    attempt: 1,
+                    maximum_attempts: 3,
+                    response,
+                },
+                RdpOutputEvent::AutoReconnected,
+            ],
+        )
+        .await;
+        assert_eq!(reconnected, reported);
+    }
+
+    // oracle: mutant an output consumer that keeps the session facts across a resize fallback's new connection
+    #[tokio::test]
+    async fn session_info_is_cleared_by_a_resize_fallback() {
+        use ironrdp_client::rdp::{DisplayResizeFallbackReason, RdpOutputEvent};
+
+        let (daemon, _, live, _) = active_rail_session(false);
+        let cleared = session_info_after(
+            &daemon,
+            &live,
+            vec![
+                RdpOutputEvent::RemoteSessionId(2),
+                RdpOutputEvent::LoginComplete,
+                RdpOutputEvent::DisplayResizeFallback(DisplayResizeFallbackReason::CapabilitiesTimedOut),
+            ],
+        )
+        .await;
+        assert_eq!(cleared, crate::ipc::SessionInfo::default());
+    }
+
+    // oracle: mutant an output consumer whose network fact a result without a bandwidth replaces whole
+    #[tokio::test]
+    async fn session_info_keeps_the_bandwidth_a_later_rtt_only_result_leaves_out() {
+        use ironrdp_client::rdp::RdpOutputEvent;
+
+        let (daemon, _, live, _) = active_rail_session(false);
+        let reported = session_info_after(
+            &daemon,
+            &live,
+            vec![
+                RdpOutputEvent::NetworkCharacteristics {
+                    base_rtt_ms: Some(3),
+                    bandwidth_kbps: Some(10_000),
+                    average_rtt_ms: 4,
+                },
+                RdpOutputEvent::NetworkCharacteristics {
+                    base_rtt_ms: Some(2),
+                    bandwidth_kbps: None,
+                    average_rtt_ms: 5,
+                },
+            ],
+        )
+        .await;
+        let network = crate::ipc::NetworkCharacteristicsInfo {
+            base_rtt_ms: Some(2),
+            bandwidth_kbps: Some(10_000),
+            average_rtt_ms: 5,
+        };
+        assert_eq!(reported.network, Some(network));
+    }
+
+    // oracle: mutant an output consumer that restores the redirecting server's facts when a reconnect is redirected
+    #[tokio::test]
+    async fn session_info_is_cleared_by_a_redirect_during_a_reconnect() {
+        use ironrdp_client::rdp::RdpOutputEvent;
+
+        let (daemon, _, live, _) = active_rail_session(false);
+        let (response, _decision) = tokio::sync::oneshot::channel();
+        let redirected = session_info_after(
+            &daemon,
+            &live,
+            vec![
+                RdpOutputEvent::AutoReconnecting {
+                    disconnect_reason: 0,
+                    attempt: 1,
+                    maximum_attempts: 3,
+                    response,
+                },
+                RdpOutputEvent::RemoteSessionId(3),
+                RdpOutputEvent::ServerRedirected {
+                    target: "target.example:3389".to_owned(),
+                },
+                RdpOutputEvent::Connected,
+            ],
+        )
+        .await;
+        assert_eq!(redirected, crate::ipc::SessionInfo::default());
+    }
+
+    // oracle: mutant an output consumer that restores the facts from before a resize fallback during a reconnect
+    #[tokio::test]
+    async fn session_info_is_cleared_by_a_resize_fallback_during_a_reconnect() {
+        use ironrdp_client::rdp::{DisplayResizeFallbackReason, RdpOutputEvent};
+
+        let (daemon, _, live, _) = active_rail_session(false);
+        let (response, _decision) = tokio::sync::oneshot::channel();
+        let cleared = session_info_after(
+            &daemon,
+            &live,
+            vec![
+                RdpOutputEvent::AutoReconnecting {
+                    disconnect_reason: 0,
+                    attempt: 1,
+                    maximum_attempts: 3,
+                    response,
+                },
+                RdpOutputEvent::RemoteSessionId(3),
+                RdpOutputEvent::DisplayResizeFallback(DisplayResizeFallbackReason::CapabilitiesTimedOut),
+                RdpOutputEvent::Connected,
+            ],
+        )
+        .await;
+        assert_eq!(cleared, crate::ipc::SessionInfo::default());
+    }
+
+    // oracle: mutant an output consumer that still tracks a reconnect the server accepted
+    #[tokio::test]
+    async fn session_info_survives_a_connected_after_an_accepted_reconnect() {
+        use ironrdp_client::rdp::RdpOutputEvent;
+
+        let (daemon, _, live, _) = active_rail_session(false);
+        let (response, _decision) = tokio::sync::oneshot::channel();
+        let reported = session_info_after(
+            &daemon,
+            &live,
+            vec![
+                RdpOutputEvent::RemoteSessionId(2),
+                RdpOutputEvent::LoginComplete,
+                RdpOutputEvent::AutoReconnecting {
+                    disconnect_reason: 0,
+                    attempt: 1,
+                    maximum_attempts: 3,
+                    response,
+                },
+                RdpOutputEvent::AutoReconnected,
+                RdpOutputEvent::Connected,
+            ],
+        )
+        .await;
+        assert_eq!(
+            reported,
+            crate::ipc::SessionInfo {
+                remote_session_id: Some(2),
+                logon_complete: true,
+                ..crate::ipc::SessionInfo::default()
+            }
+        );
+    }
+
+    // oracle: mutant an output consumer that keeps the earlier session's facts after the server rejects the cookie
+    // oracle: mutant an output consumer that clears what the rejected reconnect's new connection reported
+    #[tokio::test]
+    async fn session_info_after_a_rejected_reconnect_keeps_only_what_the_new_connection_reported() {
+        use ironrdp_client::rdp::RdpOutputEvent;
+
+        let (daemon, _, live, _) = active_rail_session(false);
+        let (response, _decision) = tokio::sync::oneshot::channel();
+        let fresh_logon = session_info_after(
+            &daemon,
+            &live,
+            vec![
+                RdpOutputEvent::RemoteSessionId(2),
+                RdpOutputEvent::LoginComplete,
+                RdpOutputEvent::AutoReconnecting {
+                    disconnect_reason: 0,
+                    attempt: 1,
+                    maximum_attempts: 3,
+                    response,
+                },
+                RdpOutputEvent::NetworkCharacteristics {
+                    base_rtt_ms: Some(4),
+                    bandwidth_kbps: None,
+                    average_rtt_ms: 5,
+                },
+                // The client sends `Connected` instead of `AutoReconnected` when the server rejected the cookie.
+                RdpOutputEvent::Connected,
+            ],
+        )
+        .await;
+        let network = crate::ipc::NetworkCharacteristicsInfo {
+            base_rtt_ms: Some(4),
+            bandwidth_kbps: None,
+            average_rtt_ms: 5,
+        };
+        assert_eq!(
+            fresh_logon,
+            crate::ipc::SessionInfo {
+                network: Some(network),
+                ..crate::ipc::SessionInfo::default()
+            }
+        );
+    }
+
+    // oracle: mutant a Daemon::connect path that hardcodes pointer_software_rendering instead of forwarding DaemonOptions
+    #[test]
+    fn daemon_connect_config_applies_pointer_software_rendering_option() {
+        let mut properties = PropertySet::new();
+        properties.insert("full address", "127.0.0.1:3389");
+        properties.insert("username", "alice");
+        properties.set_clear_text_password("secret");
+
+        let default_daemon =
+            Daemon::with_options(PropertySet::new(), DaemonOptions::default()).expect("valid default daemon options");
+        let default_prepared = default_daemon
+            .prepare_connect(properties.clone())
+            .expect("default connect config builds");
+        assert!(default_prepared.config.connector().pointer_software_rendering);
+
+        let hardware_cursor_daemon = Daemon::with_options(
+            PropertySet::new(),
+            DaemonOptions::default().with_pointer_software_rendering(false),
+        )
+        .expect("valid hardware-cursor daemon options");
+        let hardware_cursor_prepared = hardware_cursor_daemon
+            .prepare_connect(properties)
+            .expect("hardware-cursor connect config builds");
+        assert!(!hardware_cursor_prepared.config.connector().pointer_software_rendering);
+    }
+
+    // oracle: mutant a Daemon::current_cursor that fails to report the default state when no session exists
+    #[test]
+    fn current_cursor_without_session_is_default() {
+        let daemon = Daemon::with_overlay(PropertySet::new());
+        assert_eq!(daemon.current_cursor(), (0, PointerState::Default));
+    }
+
+    // oracle: mutant an output consumer that drops pointer updates, fails to advance generation on change, or churns generation on unchanged cursor state
+    #[tokio::test]
+    async fn pointer_events_update_current_cursor_deduplicate_and_notify() {
+        use ironrdp_client::rdp::RdpOutputEvent;
+        use ironrdp_graphics::pointer::DecodedPointer;
+
+        let (daemon, _input_rx, live, rail_notify) = active_rail_session(false);
+        let (notify_tx, mut notify_rx) = mpsc::channel(1);
+        let (output_tx, output_rx) = output_channel(4);
+
+        let consumer = tokio::spawn(consume_output(
+            output_rx,
+            Arc::clone(&live),
+            Some(notify_tx),
+            rail_notify,
+            Arc::new(tokio::sync::Notify::new()),
+            Arc::new(AtomicU64::new(2)),
+        ));
+
+        let (g0, state0) = daemon.current_cursor();
+        assert_eq!(state0, PointerState::Default);
+
+        // Repeating Default while already Default must not advance cursor_generation.
+        output_tx
+            .send(RdpOutputEvent::PointerDefault)
+            .await
+            .expect("send redundant pointer default");
+        assert_eq!(notify_rx.recv().await, Some(()));
+        assert_eq!(daemon.current_cursor(), (g0, PointerState::Default));
+
+        let rgba = vec![
+            0xFF, 0x00, 0x00, 0xFF, 0x00, 0xFF, 0x00, 0x80, 0x00, 0x00, 0xFF, 0x40, 0xFF, 0xFF, 0xFF, 0x00,
+        ];
+        let expected_bitmap = PointerState::Bitmap(PointerBitmap {
+            width: 2,
+            height: 2,
+            hotspot_x: 1,
+            hotspot_y: 0,
+            rgba: rgba.clone(),
+        });
+        output_tx
+            .send(RdpOutputEvent::PointerBitmap(Arc::new(DecodedPointer {
+                width: 2,
+                height: 2,
+                hotspot_x: 1,
+                hotspot_y: 0,
+                bitmap_data: rgba.clone(),
+            })))
+            .await
+            .expect("send pointer bitmap");
+        assert_eq!(notify_rx.recv().await, Some(()));
+        let (g1, state1) = daemon.current_cursor();
+        assert!(g0 < g1);
+        assert_eq!(state1, expected_bitmap);
+
+        // Repeating an identical bitmap must not advance cursor_generation.
+        output_tx
+            .send(RdpOutputEvent::PointerBitmap(Arc::new(DecodedPointer {
+                width: 2,
+                height: 2,
+                hotspot_x: 1,
+                hotspot_y: 0,
+                bitmap_data: rgba,
+            })))
+            .await
+            .expect("send identical pointer bitmap");
+        assert_eq!(notify_rx.recv().await, Some(()));
+        assert_eq!(daemon.current_cursor(), (g1, expected_bitmap));
+
+        output_tx
+            .send(RdpOutputEvent::PointerHidden)
+            .await
+            .expect("send pointer hidden");
+        assert_eq!(notify_rx.recv().await, Some(()));
+        let (g2, state2) = daemon.current_cursor();
+        assert!(g1 < g2);
+        assert_eq!(state2, PointerState::Hidden);
+
+        // Repeating Hidden while already Hidden must not advance cursor_generation.
+        output_tx
+            .send(RdpOutputEvent::PointerHidden)
+            .await
+            .expect("send redundant pointer hidden");
+        assert_eq!(notify_rx.recv().await, Some(()));
+        assert_eq!(daemon.current_cursor(), (g2, PointerState::Hidden));
+
+        output_tx
+            .send(RdpOutputEvent::PointerDefault)
+            .await
+            .expect("send pointer default");
+        assert_eq!(notify_rx.recv().await, Some(()));
+        let (g3, state3) = daemon.current_cursor();
+        assert!(g2 < g3);
+        assert_eq!(state3, PointerState::Default);
+
+        // Channel close when cursor is already Default must not bump generation.
+        drop(output_tx);
+        consumer.await.expect("consume output");
+        assert_eq!(daemon.current_cursor(), (g3, PointerState::Default));
+    }
+
+    // oracle: mutant a disconnect path that notifies on no-op default reset or lets in-flight pointer updates overwrite shutdown reset
+    #[tokio::test]
+    async fn disconnect_resets_cursor_idempotently_and_rejects_subsequent_pointer_updates() {
+        use ironrdp_client::rdp::RdpOutputEvent;
+        use ironrdp_graphics::pointer::DecodedPointer;
+
+        // Disconnecting while cursor is already Default must not bump generation or notify.
+        let (daemon_default, _input_rx, _live, _rail_notify) = active_rail_session(false);
+        let (notify_tx, mut notify_rx) = mpsc::channel(1);
+        let daemon_default = daemon_default.with_notification(notify_tx);
+        let (g0, _) = daemon_default.current_cursor();
+        assert!(daemon_default.disconnect().is_ok());
+        assert_eq!(daemon_default.current_cursor(), (g0, PointerState::Default));
+        assert!(matches!(notify_rx.try_recv(), Err(mpsc::error::TryRecvError::Empty)));
+
+        // Disconnecting with a non-default cursor resets it, notifies, and ignores pending pointer updates.
+        let (daemon, _input_rx, live, rail_notify) = active_rail_session(false);
+        let (notify_tx, mut notify_rx) = mpsc::channel(1);
+        let daemon = daemon.with_notification(notify_tx.clone());
+        {
+            let mut guard = live.lock().expect("session live state poisoned");
+            assert!(guard.set_cursor(PointerState::Hidden));
+        }
+        let (before_disconnect, state_before) = daemon.current_cursor();
+        assert_eq!(state_before, PointerState::Hidden);
+
+        assert!(daemon.disconnect().is_ok());
+        let (after_disconnect, state_after) = daemon.current_cursor();
+        assert!(before_disconnect < after_disconnect);
+        assert_eq!(state_after, PointerState::Default);
+        assert_eq!(notify_rx.try_recv(), Ok(()));
+
+        // Queue an in-flight frame and pointer appearance while shutting down; consume_output must
+        // keep cursor_closed and reject the pointer appearance even if a frame arrives first.
+        let (output_tx, output_rx) = output_channel(4);
+        output_tx
+            .send(frame_event())
+            .await
+            .expect("queue in-flight frame during disconnect");
+        output_tx
+            .send(RdpOutputEvent::PointerBitmap(Arc::new(DecodedPointer {
+                width: 1,
+                height: 1,
+                hotspot_x: 0,
+                hotspot_y: 0,
+                bitmap_data: vec![0xFF, 0x00, 0x00, 0xFF],
+            })))
+            .await
+            .expect("queue pointer bitmap during disconnect");
+        drop(output_tx);
+        consume_output(
+            output_rx,
+            Arc::clone(&live),
+            Some(notify_tx),
+            rail_notify,
+            Arc::new(tokio::sync::Notify::new()),
+            Arc::new(AtomicU64::new(2)),
+        )
+        .await;
+        assert_eq!(daemon.current_cursor(), (after_disconnect, PointerState::Default));
+    }
+
+    // oracle: mutant a cursor reset path that misses a boundary event or lets a pre-boundary queued pointer appearance restore the old cursor
+    #[tokio::test]
+    async fn cursor_resets_across_connection_and_termination_boundaries_without_stale_appearances() {
+        use ironrdp_client::rdp::{DisplayResizeFallbackReason, RdpOutputEvent};
+        use ironrdp_graphics::pointer::DecodedPointer;
+
+        // DisplayResizeFallback alone and followed immediately by Connected.
+        assert_boundary_resets_without_stale_appearance(vec![RdpOutputEvent::DisplayResizeFallback(
+            DisplayResizeFallbackReason::CapabilitiesTimedOut,
+        )])
+        .await;
+        assert_boundary_resets_without_stale_appearance(vec![
+            RdpOutputEvent::DisplayResizeFallback(DisplayResizeFallbackReason::CapabilitiesTimedOut),
+            RdpOutputEvent::Connected,
+        ])
+        .await;
+
+        // ServerRedirected alone and followed immediately by Connected.
+        assert_boundary_resets_without_stale_appearance(vec![RdpOutputEvent::ServerRedirected {
+            target: "target.example:3389".to_owned(),
+        }])
+        .await;
+        assert_boundary_resets_without_stale_appearance(vec![
+            RdpOutputEvent::ServerRedirected {
+                target: "target.example:3389".to_owned(),
+            },
+            RdpOutputEvent::Connected,
+        ])
+        .await;
+
+        // Terminated (Ok and Err) and ConnectionFailure.
+        assert_boundary_resets_without_stale_appearance(vec![RdpOutputEvent::Terminated(Ok(
+            ironrdp_session::GracefulDisconnectReason::UserInitiated,
+        ))])
+        .await;
+        assert_boundary_resets_without_stale_appearance(vec![RdpOutputEvent::Terminated(Err(
+            ironrdp_session::custom_err!("test", std::io::Error::other("boom")),
+        ))])
+        .await;
+        assert_boundary_resets_without_stale_appearance(vec![RdpOutputEvent::ConnectionFailure(
+            ironrdp_connector::custom_err!("test", std::io::Error::other("boom")),
+        )])
+        .await;
+
+        // Rejected automatic reconnect (AutoReconnecting -> Connected) resets cursor and drops stale bitmap.
+        let (response, _decision) = tokio::sync::oneshot::channel();
+        assert_boundary_resets_without_stale_appearance(vec![
+            RdpOutputEvent::AutoReconnecting {
+                disconnect_reason: 0,
+                attempt: 1,
+                maximum_attempts: 3,
+                response,
+            },
+            RdpOutputEvent::Connected,
+        ])
+        .await;
+
+        // Channel close without explicit Terminated event still resets a non-default cursor.
+        let (daemon, _input_rx, live, rail_notify) = active_rail_session(false);
+        let before_gen = {
+            let mut guard = live.lock().expect("session live state poisoned");
+            assert!(guard.set_cursor(PointerState::Hidden));
+            guard.cursor_generation
+        };
+        let (output_tx, output_rx) = output_channel(1);
+        drop(output_tx);
+        consume_output(
+            output_rx,
+            Arc::clone(&live),
+            None,
+            rail_notify,
+            Arc::new(tokio::sync::Notify::new()),
+            Arc::new(AtomicU64::new(2)),
+        )
+        .await;
+        let (after_gen, state) = daemon.current_cursor();
+        assert!(before_gen < after_gen);
+        assert_eq!(state, PointerState::Default);
+
+        return;
+
+        /// Installs a non-default cursor, queues a stale pointer bitmap before `boundary_events`
+        /// without waiting for consumption, and asserts the reset happens while the channel is
+        /// still open (not masked by channel-close cleanup) and holds after close.
+        async fn assert_boundary_resets_without_stale_appearance(boundary_events: Vec<RdpOutputEvent>) {
+            let (daemon, _input_rx, live, rail_notify) = active_rail_session(false);
+            let before_gen = {
+                let mut guard = live.lock().expect("session live state poisoned");
+                assert!(guard.set_cursor(PointerState::Hidden));
+                guard.cursor_generation
+            };
+
+            let (output_tx, output_rx) = output_channel(boundary_events.len().max(1) + 2);
+            output_tx
+                .send(RdpOutputEvent::PointerBitmap(Arc::new(DecodedPointer {
+                    width: 1,
+                    height: 1,
+                    hotspot_x: 0,
+                    hotspot_y: 0,
+                    bitmap_data: vec![0xAA, 0x00, 0x00, 0xFF],
+                })))
+                .await
+                .expect("queue stale pointer bitmap before boundary");
+            for event in boundary_events {
+                output_tx.send(event).await.expect("queue boundary event");
+            }
+
+            let (notify_tx, mut notify_rx) = mpsc::channel(1);
+            let consumer = tokio::spawn(consume_output(
+                output_rx,
+                Arc::clone(&live),
+                Some(notify_tx),
+                rail_notify,
+                Arc::new(tokio::sync::Notify::new()),
+                Arc::new(AtomicU64::new(2)),
+            ));
+
+            // Send a sentinel `MustDeliver` event (`LoginComplete`) that does not touch the cursor
+            // and wait until it is observed, proving all prior boundary events (and any stale
+            // pointer slot) have been processed while `output_tx` is still open.
+            output_tx
+                .send(RdpOutputEvent::LoginComplete)
+                .await
+                .expect("queue synchronization sentinel");
+            loop {
+                let _ = notify_rx.recv().await;
+                if live
+                    .lock()
+                    .expect("session live state poisoned")
+                    .session_info
+                    .logon_complete
+                {
+                    break;
+                }
+            }
+
+            let (after_boundary_gen, state_while_open) = daemon.current_cursor();
+            assert!(before_gen < after_boundary_gen);
+            assert_eq!(state_while_open, PointerState::Default);
+
+            drop(output_tx);
+            consumer.await.expect("consume output");
+            assert_eq!(daemon.current_cursor(), (after_boundary_gen, PointerState::Default));
+        }
     }
 }

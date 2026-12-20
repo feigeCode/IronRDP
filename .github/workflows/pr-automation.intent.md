@@ -3,57 +3,37 @@
 Automatic classification and review use their canonical check run as a bounded ownership lease.
 The marker contains only `v1`, the work kind, the exact head SHA, and the workflow run ID and attempt.
 An active owner blocks queued or concurrent duplicate provider work, while a terminal, canceled, or missing owner permits a new claim.
+The owner is the workflow run, so a later attempt of the same run, such as a rerun of failed jobs, continues the lease.
+Admission waits for its own claim to appear in the check-run listing before trusting ownership read from it, and fails visibly if the listing never catches up, so a rerun of the failed jobs can retry.
 This intentionally provides at-least-once model execution rather than artifact recovery, receipts, a transaction ledger, or lifecycle reconciliation.
 The final writer verifies its ownership again, and canonical success remains absorbing for the same head.
+A failed admission reports its failure without a lease, after superseding its own claim, and skips the report while another live run holds a claim for the head.
+That guard is best-effort under check-run listing lag; a concurrent successful review corrects any stale failure state because canonical success remains absorbing.
 Rare partial publication failures require manual repair rather than recovery automation.
+The admission claims and the final writer retry transient GitHub server errors with bounded backoff only for requests whose repetition cannot duplicate a comment, review, check, or dispatch.
 
-The Helmcode key permits at most 25 parallel requests.
-
-Allocate more capacity to slower review pipelines than to fast classifiers:
-
-- Run at most 4 classifier agents in parallel.
-- Run at most 7 reviewer pipelines, each with at most 3 specialist reviews in parallel.
-
-That totals at most 25 parallel requests at any time: 4 for classifiers and 21 for review pipelines.
+Classification and review have no provider-specific concurrency limits.
 All model-output schemas are internal and unversioned.
-
-For simplicity, derive static concurrency lanes from the pull request number instead of using an external semaphore service.
-
-```text
-classifier-lane = (pr-number % 4) + 1 // 1 through 4
-review-pipeline-lane = (pr-number % 7) + 1 // 1 through 7
-```
-
-At the classifier job level:
-
-```yaml
-concurrency:
-  group: llm-classifier-${{ classifier-lane }}
-  cancel-in-progress: false
-  queue: max
-```
-
-And for the reviewer pipeline job:
-
-```yaml
-concurrency:
-  group: llm-reviewer-pipeline-${{ review-pipeline-lane }}
-  cancel-in-progress: false
-  queue: max
-```
-
-Each reviewer-pipeline lane must lock the entire review pipeline, not each reviewer job.
-The review pipeline must therefore live in a reusable workflow, with lane concurrency on its caller job.
 
 ## Classification
 
 - Configure the classifier action for at most four request retries after the initial attempt.
 - Bound the streamed classifier stage independently of its enclosing job's cleanup allowance.
 
+Use IFBench and BFCL as secondary candidate-selection references for classifier constraint following and tool reliability.
+Treat the classifier model and its explicitly configured reasoning effort as candidate-selection variables.
+Decide classifier suitability from IronRDP routing correctness, false legitimacy blocks, output validity, completion reliability, latency and total cost.
+Public benchmark scores do not establish classification accuracy on their own.
+Lower cost does not justify missed required specialist routing.
+Verify account and provider-policy eligibility before execution; public catalog availability and pricing do not establish access.
+
+Every classifier request, including repair and retry attempts, must enforce provider-specific input and output unit-price ceilings no greater than the recorded GLM 5.4 reference.
+Use ordinary uncached rates and applicable context tiers, preserve provider access and privacy restrictions, and fail explicitly when no permitted endpoint satisfies the constraints.
+
 ## Reviewer pipeline
 
 - Require valid classification for the exact PR head; missing, stale, or invalid classification is an invocation error.
-- Select specialists and identify which are required from that classification, then call `review-pipeline.yml`.
+- Select specialists from that classification and the deterministic diff facts recorded with it, identify which are required, then call `review-pipeline.yml`.
 - Publish only after all required specialists succeed and the general review passes validation.
 
 The published comments include the name of the specialist that found the finding.
@@ -102,7 +82,8 @@ Every non-bot author is eligible immediately; there is no prior-merge requiremen
 Block model review for likely non-legitimate changes and hand the green exact head to a human reviewer.
 Label a suspected overlap with another pull request at confidence 0.85 or greater as `triage/overlap`, and keep it advisory: it never blocks review and never asks for maintainer handoff on its own.
 Unavailable or invalid exact-head classification applies only `automation-failed`.
-Risk and protocol relevance select reviewers but do not suppress review.
+Risk, protocol relevance, and deterministic diff facts select reviewers but do not suppress review.
+Only risk and protocol relevance make a reviewer required.
 
 Fork pull requests share a quota of 50 per UTC day.
 Exclude `OWNER` and `MEMBER` pull requests from enforcement and counting, and preserve the same-repository exemption.

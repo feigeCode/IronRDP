@@ -24,10 +24,10 @@ use ironrdp_rdpei::pdu::{
 };
 
 use crate::wire::{
-    bytes_size, opt_bytes_size, opt_string_size, opt_u16_size, opt_u64_size, propertyset, read_bool, read_bytes,
-    read_char, read_mouse_button, read_opt_bytes, read_opt_string, read_opt_u16, read_opt_u64, read_string,
-    string_size, write_bool, write_bytes, write_char, write_mouse_button, write_opt_bytes, write_opt_string,
-    write_opt_u16, write_opt_u64, write_string,
+    bytes_size, opt_bytes_size, opt_string_size, opt_u16_size, opt_u32_size, opt_u64_size, propertyset, read_bool,
+    read_bytes, read_char, read_mouse_button, read_opt_bytes, read_opt_string, read_opt_u16, read_opt_u32,
+    read_opt_u64, read_string, string_size, write_bool, write_bytes, write_char, write_mouse_button, write_opt_bytes,
+    write_opt_string, write_opt_u16, write_opt_u32, write_opt_u64, write_string,
 };
 
 /// Maximum number of Unicode scalar values accepted in one [`Request::UnicodeText`] request.
@@ -93,9 +93,7 @@ pub const MAX_TOUCH_FRAMES: usize = 64;
 
 /// Maximum contacts in one MS-RDPEI pen frame accepted over RPC.
 ///
-/// Clients currently construct [`ironrdp_rdpei::RdpeiClient::default`], which advertises V200 with
-/// empty `CS_READY` feature flags. Until multi-pen negotiation is plumbed through, only a single
-/// pen contact with `deviceId == 0` is accepted ([MS-RDPEI] 3.1.1.1).
+/// Stateless conversion keeps `device_id`; the RDPEI channel gates nonzero IDs on multipen ([MS-RDPEI] 2.2.3.7.1.1).
 pub const MAX_PEN_CONTACTS: usize = 1;
 
 /// Maximum pen frames in one [`Request::Pen`] PDU accepted over RPC.
@@ -286,9 +284,10 @@ fn touch_contact_from_request(contact: TouchContactRequest) -> Result<TouchConta
 
 /// Validates and converts an RPC pen request into an MS-RDPEI pen event PDU.
 ///
-/// Rejects empty frames/contacts, count limits, nonzero device IDs, a nonzero first-frame offset,
+/// Rejects empty frames/contacts, count limits, a nonzero first-frame offset,
 /// unknown or illegal flag combinations, optional-field semantic ranges, and values outside the
 /// MS-RDPEI varint ranges used on the wire.
+/// Stateless conversion keeps `device_id`; the RDPEI channel gates nonzero IDs on multipen ([MS-RDPEI] 2.2.3.7.1.1).
 pub fn pen_event_from_request(encode_time: u32, frames: Vec<PenFrameRequest>) -> Result<PenEventPdu, Response> {
     if frames.is_empty() {
         return Err(Response::typed_error(
@@ -347,12 +346,6 @@ pub fn pen_event_from_request(encode_time: u32, frames: Vec<PenFrameRequest>) ->
 }
 
 fn pen_contact_from_request(contact: PenContactRequest) -> Result<PenContact, Response> {
-    if contact.device_id != 0 {
-        return Err(Response::typed_error(
-            AgentErrorCategory::InvalidRequest,
-            "pen device_id must be zero until multi-pen is negotiated",
-        ));
-    }
     if FourByteSigned::new(contact.x).is_err() || FourByteSigned::new(contact.y).is_err() {
         return Err(Response::typed_error(
             AgentErrorCategory::InvalidRequest,
@@ -449,10 +442,17 @@ pub enum Request {
     Disconnect,
     /// Disconnect only if the active session belongs to `server` (`host[:port]`).
     DisconnectMatching { server: String },
+    /// Ask the NOW agent inside the remote session to log the user off.
+    ///
+    /// `Ok` means the request was written to the NOW channel. The NOW logoff message has no
+    /// response, so the caller confirms the logoff by observing the end of the RDP session.
+    Logoff,
     /// Shut down the daemon after its reply has been written.
     DaemonStop,
     /// Query the current session status.
     Status,
+    /// Report the facts the server sent about the session: its ID, the logon, the network and the monitors.
+    SessionInfo,
     /// Query the live session property bag, optionally filtered.
     QueryProps { filter: Option<KeyFilter> },
     /// Return retained log lines, optionally filtered by substring and/or limited to the last `n`.
@@ -462,6 +462,12 @@ pub enum Request {
     },
     /// Capture the most recent frame (cursor composited in) as a PNG.
     Screenshot,
+    /// Wait for a frame newer than `after_frame` and reply with the session status.
+    ///
+    /// The reply is an error when the session ends or `timeout_ms` elapses first.
+    /// The caller takes `after_frame` from a status it read before the action whose result it waits for.
+    /// A frame that arrived in between then satisfies the wait at once, where a number read on arrival would miss it.
+    WaitFrame { after_frame: u64, timeout_ms: u32 },
     /// Move the mouse pointer to an absolute position.
     MouseMove { x: u16, y: u16 },
     /// Press or release a mouse button.
@@ -545,6 +551,10 @@ pub enum Request {
     },
     /// Queue a validated RAIL Execute request.
     RailExecute(RailExecuteRequest),
+    /// List the RemoteApp windows the server announced.
+    RailWindows,
+    /// Ask the server to act on one announced RemoteApp window.
+    RailWindowControl(RailWindowControlRequest),
     /// Return the last text received from the remote clipboard, if any.
     ClipboardGet,
     /// Set the local clipboard text and advertise it to the remote (`CF_UNICODETEXT` only).
@@ -587,8 +597,10 @@ impl fmt::Debug for Request {
             Self::DisconnectMatching { server } => {
                 f.debug_struct("DisconnectMatching").field("server", server).finish()
             }
+            Self::Logoff => f.write_str("Logoff"),
             Self::DaemonStop => f.write_str("DaemonStop"),
             Self::Status => f.write_str("Status"),
+            Self::SessionInfo => f.write_str("SessionInfo"),
             Self::QueryProps { filter } => f.debug_struct("QueryProps").field("filter", filter).finish(),
             Self::QueryLogs { substring, last } => f
                 .debug_struct("QueryLogs")
@@ -596,6 +608,14 @@ impl fmt::Debug for Request {
                 .field("last", last)
                 .finish(),
             Self::Screenshot => f.write_str("Screenshot"),
+            Self::WaitFrame {
+                after_frame,
+                timeout_ms,
+            } => f
+                .debug_struct("WaitFrame")
+                .field("after_frame", after_frame)
+                .field("timeout_ms", timeout_ms)
+                .finish(),
             Self::MouseMove { x, y } => f.debug_struct("MouseMove").field("x", x).field("y", y).finish(),
             Self::MouseButton { button, pressed } => f
                 .debug_struct("MouseButton")
@@ -688,6 +708,8 @@ impl fmt::Debug for Request {
                 .field("timeout_ms", timeout_ms)
                 .finish(),
             Self::RailExecute(request) => f.debug_tuple("RailExecute").field(request).finish(),
+            Self::RailWindows => f.write_str("RailWindows"),
+            Self::RailWindowControl(request) => f.debug_tuple("RailWindowControl").field(request).finish(),
             Self::ClipboardGet => f.write_str("ClipboardGet"),
             // Never print clipboard contents.
             Self::ClipboardSet { text } => f.debug_struct("ClipboardSet").field("text_len", &text.len()).finish(),
@@ -785,6 +807,10 @@ pub enum Payload {
     RailEvents(RailEventDump),
     /// A locally assigned RAIL launch identifier.
     RailLaunch(RailLaunchInfo),
+    /// The RemoteApp windows the server announced.
+    RailWindows(RailWindowList),
+    /// The facts the server sent about the session.
+    SessionInfo(SessionInfo),
     /// The remote clipboard's last `CF_UNICODETEXT` text, or `None` if unavailable.
     ClipboardText(Option<String>),
     /// The remote clipboard's last image as PNG bytes, or `None` if unavailable.
@@ -819,7 +845,9 @@ impl fmt::Debug for Payload {
             Self::NowDiagnostics(diagnostics) => f.debug_tuple("NowDiagnostics").field(diagnostics).finish(),
             Self::RailStatus(status) => f.debug_tuple("RailStatus").field(status).finish(),
             Self::RailEvents(events) => f.debug_tuple("RailEvents").field(events).finish(),
+            Self::RailWindows(windows) => f.debug_tuple("RailWindows").field(windows).finish(),
             Self::RailLaunch(launch) => f.debug_tuple("RailLaunch").field(launch).finish(),
+            Self::SessionInfo(info) => f.debug_tuple("SessionInfo").field(info).finish(),
             // Never print clipboard contents.
             Self::ClipboardText(text) => f
                 .debug_tuple("ClipboardText")
@@ -853,6 +881,56 @@ pub struct RailLaunchInfo {
     pub flags: u16,
 }
 
+/// RemoteApp windows announced by the server's windowing orders ([MS-RDPERP] 2.2.1.3.1).
+///
+/// [MS-RDPERP]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdperp
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RailWindowList {
+    /// RAIL ledger generation the windows belong to.
+    pub generation: u64,
+    pub windows: Vec<RailWindowInfo>,
+}
+
+/// One RemoteApp window, in server desktop coordinates.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RailWindowInfo {
+    pub window_id: u32,
+    pub owner_window_id: Option<u32>,
+    pub title: Option<String>,
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+    pub visible: bool,
+    /// Position in the server's z-order, 0 being topmost, if the server listed the window.
+    pub z_index: Option<u32>,
+    pub active: bool,
+}
+
+/// An action on one RemoteApp window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RailWindowControlRequest {
+    pub window_id: u32,
+    pub action: RailWindowAction,
+}
+
+/// Client-to-server RemoteApp window actions ([MS-RDPERP] 2.2.2.6.1, 2.2.2.6.3, 2.2.2.7.4).
+///
+/// [MS-RDPERP]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdperp
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RailWindowAction {
+    Activate,
+    /// New window rectangle in server desktop coordinates, right and bottom exclusive.
+    Move {
+        left: i16,
+        top: i16,
+        right: i16,
+        bottom: i16,
+    },
+    /// A raw `SC_*` system command value.
+    SystemCommand(u16),
+}
+
 /// A validated RAIL Execute request.
 #[derive(Clone, PartialEq, Eq)]
 pub struct RailExecuteRequest {
@@ -871,6 +949,74 @@ impl fmt::Debug for RailExecuteRequest {
             .field("flags", &self.flags)
             .finish()
     }
+}
+
+/// Facts the server reported about the session, returned by [`Request::SessionInfo`].
+///
+/// Each one is absent until the server sends it.
+/// All are cleared when the server redirects the connection, or a resize falls back to a new connection.
+/// The client passes on the layout from connection setup only on a first connection.
+/// `logon_complete` reads `false` until the logon notification arrives.
+/// A logon that is still continuing, or that has failed, is reported as `logon_error` instead.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SessionInfo {
+    /// ID of the remote session, from the server's logon notification.
+    pub remote_session_id: Option<u32>,
+    /// `true` once the server notified a completed logon ([MS-RDPBCGR] 2.2.10.1 "Server Save Session Info PDU").
+    ///
+    /// [MS-RDPBCGR]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/
+    pub logon_complete: bool,
+    /// The network characteristics the server last reported.
+    ///
+    /// A result can leave out the base RTT or the bandwidth ([MS-RDPBCGR] 2.2.14.1.5 "Network Characteristics Result
+    /// (RDP_NETCHAR_RESULTS)"), and then the one reported before is kept.
+    ///
+    /// [MS-RDPBCGR]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/
+    pub network: Option<NetworkCharacteristicsInfo>,
+    /// The monitor layout the server last reported, empty when it reported none.
+    pub monitors: Vec<MonitorInfo>,
+    /// The logon error, warning or status the server last reported.
+    pub logon_error: Option<LogonErrorInfo>,
+}
+
+/// Network characteristics the server measured ([MS-RDPBCGR] 2.2.14.1.5 "Network Characteristics Result
+/// (RDP_NETCHAR_RESULTS)").
+///
+/// [MS-RDPBCGR]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NetworkCharacteristicsInfo {
+    /// Lowest detected round-trip time in milliseconds, when the server reported it.
+    pub base_rtt_ms: Option<u32>,
+    /// Current bandwidth in kilobits per second, when the server reported it.
+    pub bandwidth_kbps: Option<u32>,
+    /// Current average round-trip time in milliseconds.
+    pub average_rtt_ms: u32,
+}
+
+/// One monitor of the layout the server reported ([MS-RDPBCGR] 2.2.1.3.6.1 "Monitor Definition (TS_MONITOR_DEF)").
+///
+/// `right` and `bottom` are inclusive, as in the definition.
+///
+/// [MS-RDPBCGR]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MonitorInfo {
+    pub left: i32,
+    pub top: i32,
+    pub right: i32,
+    pub bottom: i32,
+    pub primary: bool,
+}
+
+/// A logon error, warning or status the server reported ([MS-RDPBCGR] 2.2.10.1.1.4.1.1 "Logon Errors Info
+/// (TS_LOGON_ERRORS_INFO)").
+///
+/// [MS-RDPBCGR]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LogonErrorInfo {
+    /// The `ErrorNotificationType` value.
+    pub notification_type: u32,
+    /// The `ErrorNotificationData` value.
+    pub notification_data: u32,
 }
 
 /// Summary of the current RAIL observation generation.
@@ -936,6 +1082,7 @@ pub enum RailEventKind {
         kind: String,
     },
     WindowingOrders {
+        /// Size of the orders as one slow-path Orders update, including its `updateType` field.
         byte_count: u32,
     },
     /// History before this sequence was evicted from the bounded ledger.
@@ -1306,6 +1453,16 @@ pub struct StatusInfo {
     /// The server certificate that failed strict validation and is not trusted, when that is why the
     /// session failed. Interactive callers can offer to trust it and reconnect.
     pub untrusted_certificate: Option<Box<UntrustedCertificate>>,
+    /// Number of the most recent frame, counted from 1 within the session, if any.
+    ///
+    /// It grows by one with every frame the daemon receives, so replies with the same number describe the same picture.
+    /// [`Request::WaitFrame`] takes it as `after_frame`, and `0` when there is none yet.
+    pub frame_number: Option<u64>,
+    /// Number of the session, if any: each session the daemon starts gets a new one, so a caller can
+    /// tell the session it started from one that replaced it.
+    ///
+    /// `None` without a session, and from a daemon that predates session numbers.
+    pub session_id: Option<u64>,
 }
 
 /// A server certificate rejected by strict validation.
@@ -1637,6 +1794,8 @@ impl Encode for StatusInfo {
             write_string(dst, &certificate.sha256)?;
             write_string(dst, &certificate.reason)?;
         }
+        write_opt_u64(dst, self.frame_number)?;
+        write_opt_u64(dst, self.session_id)?;
         Ok(())
     }
 
@@ -1655,6 +1814,8 @@ impl Encode for StatusInfo {
             + self.untrusted_certificate.as_ref().map_or(0, |certificate| {
                 string_size(&certificate.endpoint) + string_size(&certificate.sha256) + string_size(&certificate.reason)
             })
+            + opt_u64_size(self.frame_number)
+            + opt_u64_size(self.session_id)
     }
 }
 
@@ -1678,6 +1839,10 @@ impl Decode<'_> for StatusInfo {
         } else {
             None
         };
+        // A reply from a daemon that predates frame numbers ends here.
+        let frame_number = if src.is_empty() { None } else { read_opt_u64(src)? };
+        // A reply from a daemon that predates session numbers ends here.
+        let session_id = if src.is_empty() { None } else { read_opt_u64(src)? };
         Ok(Self {
             state,
             destination,
@@ -1686,6 +1851,8 @@ impl Decode<'_> for StatusInfo {
             message,
             credentials_loaded,
             untrusted_certificate,
+            frame_number,
+            session_id,
         })
     }
 }
@@ -1766,6 +1933,175 @@ impl Decode<'_> for RailExecuteRequest {
 
 impl_pdu_pod!(RailExecuteRequest);
 
+impl Encode for RailWindowInfo {
+    fn encode(&self, dst: &mut WriteCursor<'_>) -> EncodeResult<()> {
+        ensure_size!(in: dst, size: self.size());
+        dst.write_u32(self.window_id);
+        write_opt_u32(dst, self.owner_window_id)?;
+        write_opt_string(dst, self.title.as_deref())?;
+        dst.write_i32(self.x);
+        dst.write_i32(self.y);
+        dst.write_u32(self.width);
+        dst.write_u32(self.height);
+        write_bool(dst, self.visible)?;
+        write_opt_u32(dst, self.z_index)?;
+        write_bool(dst, self.active)?;
+        Ok(())
+    }
+
+    fn name(&self) -> &'static str {
+        "ironrdp_rpc::ipc::RailWindowInfo"
+    }
+
+    fn size(&self) -> usize {
+        4 /* window_id */
+            + opt_u32_size(self.owner_window_id)
+            + opt_string_size(self.title.as_deref())
+            + 4 /* x */
+            + 4 /* y */
+            + 4 /* width */
+            + 4 /* height */
+            + 1 /* visible */
+            + opt_u32_size(self.z_index)
+            + 1 /* active */
+    }
+}
+
+impl Decode<'_> for RailWindowInfo {
+    fn decode(src: &mut ReadCursor<'_>) -> DecodeResult<Self> {
+        ensure_size!(in: src, size: 4);
+        let window_id = src.read_u32();
+        let owner_window_id = read_opt_u32(src)?;
+        let title = read_opt_string(src)?;
+        ensure_size!(in: src, size: 16);
+        let x = src.read_i32();
+        let y = src.read_i32();
+        let width = src.read_u32();
+        let height = src.read_u32();
+        let visible = read_bool(src)?;
+        let z_index = read_opt_u32(src)?;
+        let active = read_bool(src)?;
+        Ok(Self {
+            window_id,
+            owner_window_id,
+            title,
+            x,
+            y,
+            width,
+            height,
+            visible,
+            z_index,
+            active,
+        })
+    }
+}
+
+impl_pdu_pod!(RailWindowInfo);
+
+impl Encode for RailWindowList {
+    fn encode(&self, dst: &mut WriteCursor<'_>) -> EncodeResult<()> {
+        ensure_size!(in: dst, size: self.size());
+        dst.write_u64(self.generation);
+        let count: u32 = cast_length!("RAIL window count", self.windows.len())?;
+        dst.write_u32(count);
+        for window in &self.windows {
+            window.encode(dst)?;
+        }
+        Ok(())
+    }
+
+    fn name(&self) -> &'static str {
+        "ironrdp_rpc::ipc::RailWindowList"
+    }
+
+    fn size(&self) -> usize {
+        8 /* generation */ + 4 /* count */ + self.windows.iter().map(Encode::size).sum::<usize>()
+    }
+}
+
+impl Decode<'_> for RailWindowList {
+    fn decode(src: &mut ReadCursor<'_>) -> DecodeResult<Self> {
+        ensure_size!(in: src, size: 12);
+        let generation = src.read_u64();
+        let count = src.read_u32();
+        let mut windows = Vec::new();
+        for _ in 0..count {
+            windows.push(RailWindowInfo::decode(src)?);
+        }
+        Ok(Self { generation, windows })
+    }
+}
+
+impl_pdu_pod!(RailWindowList);
+
+impl Encode for RailWindowControlRequest {
+    fn encode(&self, dst: &mut WriteCursor<'_>) -> EncodeResult<()> {
+        ensure_size!(in: dst, size: self.size());
+        dst.write_u32(self.window_id);
+        match self.action {
+            RailWindowAction::Activate => dst.write_u8(0),
+            RailWindowAction::Move {
+                left,
+                top,
+                right,
+                bottom,
+            } => {
+                dst.write_u8(1);
+                dst.write_i16(left);
+                dst.write_i16(top);
+                dst.write_i16(right);
+                dst.write_i16(bottom);
+            }
+            RailWindowAction::SystemCommand(command) => {
+                dst.write_u8(2);
+                dst.write_u16(command);
+            }
+        }
+        Ok(())
+    }
+
+    fn name(&self) -> &'static str {
+        "ironrdp_rpc::ipc::RailWindowControlRequest"
+    }
+
+    fn size(&self) -> usize {
+        4 /* window_id */
+            + 1 /* action */
+            + match self.action {
+                RailWindowAction::Activate => 0,
+                RailWindowAction::Move { .. } => 2 /* left */ + 2 /* top */ + 2 /* right */ + 2 /* bottom */,
+                RailWindowAction::SystemCommand(_) => 2 /* command */,
+            }
+    }
+}
+
+impl Decode<'_> for RailWindowControlRequest {
+    fn decode(src: &mut ReadCursor<'_>) -> DecodeResult<Self> {
+        ensure_size!(in: src, size: 5);
+        let window_id = src.read_u32();
+        let action = match src.read_u8() {
+            0 => RailWindowAction::Activate,
+            1 => {
+                ensure_size!(in: src, size: 8);
+                RailWindowAction::Move {
+                    left: src.read_i16(),
+                    top: src.read_i16(),
+                    right: src.read_i16(),
+                    bottom: src.read_i16(),
+                }
+            }
+            2 => {
+                ensure_size!(in: src, size: 2);
+                RailWindowAction::SystemCommand(src.read_u16())
+            }
+            _ => return Err(ironrdp_core::invalid_field_err!("RAIL window action", "unknown action", in: src)),
+        };
+        Ok(Self { window_id, action })
+    }
+}
+
+impl_pdu_pod!(RailWindowControlRequest);
+
 impl Encode for RailStatusInfo {
     fn encode(&self, dst: &mut WriteCursor<'_>) -> EncodeResult<()> {
         ensure_size!(in: dst, size: self.size());
@@ -1819,6 +2155,106 @@ impl Decode<'_> for RailStatusInfo {
 }
 
 impl_pdu_pod!(RailStatusInfo);
+
+impl SessionInfo {
+    const MONITOR_SIZE: usize = 4 /* left */ + 4 /* top */ + 4 /* right */ + 4 /* bottom */ + 1 /* primary */;
+}
+
+impl Encode for SessionInfo {
+    fn encode(&self, dst: &mut WriteCursor<'_>) -> EncodeResult<()> {
+        ensure_size!(in: dst, size: self.size());
+        write_opt_u32(dst, self.remote_session_id)?;
+        write_bool(dst, self.logon_complete)?;
+        write_bool(dst, self.network.is_some())?;
+        if let Some(network) = &self.network {
+            write_opt_u32(dst, network.base_rtt_ms)?;
+            write_opt_u32(dst, network.bandwidth_kbps)?;
+            dst.write_u32(network.average_rtt_ms);
+        }
+        let count: u16 = cast_length!("monitor count", self.monitors.len())?;
+        dst.write_u16(count);
+        for monitor in &self.monitors {
+            dst.write_i32(monitor.left);
+            dst.write_i32(monitor.top);
+            dst.write_i32(monitor.right);
+            dst.write_i32(monitor.bottom);
+            write_bool(dst, monitor.primary)?;
+        }
+        write_bool(dst, self.logon_error.is_some())?;
+        if let Some(error) = &self.logon_error {
+            dst.write_u32(error.notification_type);
+            dst.write_u32(error.notification_data);
+        }
+        Ok(())
+    }
+
+    fn name(&self) -> &'static str {
+        "ironrdp_rpc::ipc::SessionInfo"
+    }
+
+    fn size(&self) -> usize {
+        opt_u32_size(self.remote_session_id)
+            + 1 /* logon_complete */
+            + 1 /* network presence */
+            + self.network.as_ref().map_or(0, |network| {
+                opt_u32_size(network.base_rtt_ms) + opt_u32_size(network.bandwidth_kbps) + 4 /* average_rtt_ms */
+            })
+            + 2 /* monitor count */
+            + self.monitors.len() * Self::MONITOR_SIZE
+            + 1 /* logon_error presence */
+            + self.logon_error.map_or(0, |_| 4 /* notification_type */ + 4 /* notification_data */)
+    }
+}
+
+impl Decode<'_> for SessionInfo {
+    fn decode(src: &mut ReadCursor<'_>) -> DecodeResult<Self> {
+        let remote_session_id = read_opt_u32(src)?;
+        let logon_complete = read_bool(src)?;
+        let network = if read_bool(src)? {
+            let base_rtt_ms = read_opt_u32(src)?;
+            let bandwidth_kbps = read_opt_u32(src)?;
+            ensure_size!(in: src, size: 4);
+            Some(NetworkCharacteristicsInfo {
+                base_rtt_ms,
+                bandwidth_kbps,
+                average_rtt_ms: src.read_u32(),
+            })
+        } else {
+            None
+        };
+        ensure_size!(in: src, size: 2);
+        let count = usize::from(src.read_u16());
+        ensure_size!(in: src, size: count * Self::MONITOR_SIZE);
+        let mut monitors = Vec::with_capacity(count);
+        for _ in 0..count {
+            monitors.push(MonitorInfo {
+                left: src.read_i32(),
+                top: src.read_i32(),
+                right: src.read_i32(),
+                bottom: src.read_i32(),
+                primary: read_bool(src)?,
+            });
+        }
+        let logon_error = if read_bool(src)? {
+            ensure_size!(in: src, size: 8);
+            Some(LogonErrorInfo {
+                notification_type: src.read_u32(),
+                notification_data: src.read_u32(),
+            })
+        } else {
+            None
+        };
+        Ok(Self {
+            remote_session_id,
+            logon_complete,
+            network,
+            monitors,
+            logon_error,
+        })
+    }
+}
+
+impl_pdu_pod!(SessionInfo);
 
 impl Encode for RailEventKind {
     fn encode(&self, dst: &mut WriteCursor<'_>) -> EncodeResult<()> {
@@ -2194,6 +2630,14 @@ impl Encode for Payload {
                 dst.write_u8(12);
                 launch.encode(dst)?;
             }
+            Self::SessionInfo(info) => {
+                dst.write_u8(18);
+                info.encode(dst)?;
+            }
+            Self::RailWindows(windows) => {
+                dst.write_u8(19);
+                windows.encode(dst)?;
+            }
             Self::ClipboardText(text) => {
                 dst.write_u8(13);
                 write_opt_string(dst, text.as_deref())?;
@@ -2245,6 +2689,8 @@ impl Encode for Payload {
                 Self::RailStatus(status) => status.size(),
                 Self::RailEvents(events) => events.size(),
                 Self::RailLaunch(launch) => launch.size(),
+                Self::SessionInfo(info) => info.size(),
+                Self::RailWindows(windows) => windows.size(),
                 Self::ClipboardText(text) => opt_string_size(text.as_deref()),
                 Self::ClipboardImage(png) => opt_bytes_size(png.as_deref()),
                 Self::ClipboardHtml(html) => opt_string_size(html.as_deref()),
@@ -2298,6 +2744,8 @@ impl Decode<'_> for Payload {
             10 => Ok(Self::RailStatus(RailStatusInfo::decode(src)?)),
             11 => Ok(Self::RailEvents(RailEventDump::decode(src)?)),
             12 => Ok(Self::RailLaunch(RailLaunchInfo::decode(src)?)),
+            18 => Ok(Self::SessionInfo(SessionInfo::decode(src)?)),
+            19 => Ok(Self::RailWindows(RailWindowList::decode(src)?)),
             13 => Ok(Self::ClipboardText(read_opt_string(src)?)),
             14 => {
                 let png = read_opt_bytes(src)?;
@@ -2408,8 +2856,10 @@ impl Encode for Request {
                 dst.write_u8(39);
                 write_string(dst, server)?;
             }
+            Self::Logoff => dst.write_u8(41),
             Self::DaemonStop => dst.write_u8(38),
             Self::Status => dst.write_u8(2),
+            Self::SessionInfo => dst.write_u8(43),
             Self::QueryProps { filter } => {
                 dst.write_u8(3);
                 match filter {
@@ -2432,6 +2882,15 @@ impl Encode for Request {
                 }
             }
             Self::Screenshot => dst.write_u8(5),
+            Self::WaitFrame {
+                after_frame,
+                timeout_ms,
+            } => {
+                // Tag 42: after Logoff (41).
+                dst.write_u8(42);
+                dst.write_u64(*after_frame);
+                dst.write_u32(*timeout_ms);
+            }
             Self::MouseMove { x, y } => {
                 dst.write_u8(6);
                 dst.write_u16(*x);
@@ -2552,6 +3011,11 @@ impl Encode for Request {
                 dst.write_u8(24);
                 request.encode(dst)?;
             }
+            Self::RailWindows => dst.write_u8(44),
+            Self::RailWindowControl(request) => {
+                dst.write_u8(45);
+                request.encode(dst)?;
+            }
             Self::RailWait {
                 after_sequence,
                 timeout_ms,
@@ -2624,13 +3088,16 @@ impl Encode for Request {
                     propertyset::size(properties) + opt_string_size(log_directive.as_deref())
                 }
                 Self::Disconnect
+                | Self::Logoff
                 | Self::DaemonStop
                 | Self::Status
+                | Self::SessionInfo
                 | Self::Screenshot
                 | Self::NowCapabilities
                 | Self::NowList
                 | Self::NowDiagnostics
                 | Self::RailStatus
+                | Self::RailWindows
                 | Self::ClipboardGet
                 | Self::ClipboardGetImage
                 | Self::ClipboardGetHtml => 0,
@@ -2668,7 +3135,9 @@ impl Encode for Request {
                 Self::NowStdin { data, .. } => 8 /* operation_id */ + bytes_size(data) + 1 /* last */,
                 Self::RailEvents { after_sequence } => opt_u64_size(*after_sequence),
                 Self::RailExecute(request) => request.size(),
+                Self::RailWindowControl(request) => request.size(),
                 Self::RailWait { after_sequence, .. } => opt_u64_size(*after_sequence) + 4 /* timeout_ms */,
+                Self::WaitFrame { .. } => 8 /* after_frame */ + 4 /* timeout_ms */,
                 Self::Pen { frames, .. } => {
                     4 /* encode_time */ + 2 /* frame_count */
                         + frames
@@ -2709,8 +3178,12 @@ impl Decode<'_> for Request {
             39 => Ok(Self::DisconnectMatching {
                 server: read_string(src)?,
             }),
+            41 => Ok(Self::Logoff),
             38 => Ok(Self::DaemonStop),
             2 => Ok(Self::Status),
+            43 => Ok(Self::SessionInfo),
+            44 => Ok(Self::RailWindows),
+            45 => Ok(Self::RailWindowControl(RailWindowControlRequest::decode(src)?)),
             3 => {
                 ensure_size!(in: src, size: 1);
                 let filter = match src.read_u8() {
@@ -2734,6 +3207,13 @@ impl Decode<'_> for Request {
                 Ok(Self::QueryLogs { substring, last })
             }
             5 => Ok(Self::Screenshot),
+            42 => {
+                ensure_size!(in: src, size: 8 /* after_frame */ + 4 /* timeout_ms */);
+                Ok(Self::WaitFrame {
+                    after_frame: src.read_u64(),
+                    timeout_ms: src.read_u32(),
+                })
+            }
             6 => {
                 ensure_size!(in: src, size: 4);
                 let x = src.read_u16();
@@ -3324,8 +3804,9 @@ mod tests {
     use ironrdp_core::{decode, encode_vec};
 
     use super::{
-        KeyInput, MAX_KEY_BATCH_EVENTS, MAX_RAIL_EVENT_DUMP_EVENTS, RailEvent, RailEventDump, RailEventKind,
-        RailExecuteRequest, Request,
+        KeyInput, MAX_KEY_BATCH_EVENTS, MAX_RAIL_EVENT_DUMP_EVENTS, Payload, RailEvent, RailEventDump, RailEventKind,
+        RailExecuteRequest, RailWindowAction, RailWindowControlRequest, RailWindowInfo, RailWindowList, Request,
+        Response,
     };
 
     #[test]
@@ -3343,6 +3824,144 @@ mod tests {
         let encoded = encode_vec(&request).expect("encode");
         assert_eq!(encoded[0], 39);
         assert_eq!(decode::<Request>(&encoded).expect("decode"), request);
+    }
+
+    // oracle: mutant a Logoff encoding that writes a different tag or does not round-trip
+    #[test]
+    fn logoff_encodes_as_request_tag_41_and_round_trips() {
+        let encoded = encode_vec(&Request::Logoff).expect("encode");
+        assert_eq!(encoded, [41]);
+        assert_eq!(decode::<Request>(&encoded).expect("decode"), Request::Logoff);
+    }
+
+    // oracle: mutant a WaitFrame encoding that reuses a tag, drops a field, or does not round-trip
+    #[test]
+    fn wait_frame_encodes_as_request_tag_42_and_round_trips() {
+        let request = Request::WaitFrame {
+            after_frame: 7,
+            timeout_ms: 1_500,
+        };
+        let encoded = encode_vec(&request).expect("encode");
+        assert_eq!(encoded[0], 42);
+        assert_eq!(decode::<Request>(&encoded).expect("decode"), request);
+    }
+
+    // oracle: mutant a RAIL window request that reuses a tag, drops an action field, or confuses actions
+    #[test]
+    fn rail_window_requests_use_tags_44_and_45_and_round_trip() {
+        assert_eq!(encode_vec(&Request::RailWindows).expect("encode"), [44]);
+        assert_eq!(decode::<Request>(&[44]).expect("decode"), Request::RailWindows);
+
+        for action in [
+            RailWindowAction::Activate,
+            RailWindowAction::Move {
+                left: -10,
+                top: 20,
+                right: 300,
+                bottom: 400,
+            },
+            RailWindowAction::SystemCommand(0xF060),
+        ] {
+            let request = Request::RailWindowControl(RailWindowControlRequest {
+                window_id: 0x7F00_0001,
+                action,
+            });
+            let encoded = encode_vec(&request).expect("encode");
+            assert_eq!(encoded[0], 45);
+            assert_eq!(decode::<Request>(&encoded).expect("decode"), request);
+        }
+        assert!(decode::<Request>(&[45, 1, 0, 0, 0, 3]).is_err());
+    }
+
+    // oracle: mutant a window list codec that drops optional fields or reorders coordinates
+    #[test]
+    fn rail_window_list_round_trips_as_payload_tag_19() {
+        let response = Response::Ok(Payload::RailWindows(RailWindowList {
+            generation: 3,
+            windows: vec![
+                RailWindowInfo {
+                    window_id: 1,
+                    owner_window_id: None,
+                    title: Some("Untitled".to_owned()),
+                    x: -5,
+                    y: 7,
+                    width: 640,
+                    height: 480,
+                    visible: true,
+                    z_index: Some(0),
+                    active: true,
+                },
+                RailWindowInfo {
+                    window_id: 2,
+                    owner_window_id: Some(1),
+                    title: None,
+                    x: 10,
+                    y: 20,
+                    width: 30,
+                    height: 40,
+                    visible: false,
+                    z_index: None,
+                    active: false,
+                },
+            ],
+        }));
+        let encoded = encode_vec(&response).expect("encode");
+        assert_eq!(decode::<Response>(&encoded).expect("decode"), response);
+    }
+
+    // oracle: mutant a status decoder that requires the frame number, rejecting an older daemon's reply
+    #[test]
+    fn status_decodes_legacy_reply_without_frame_number() {
+        let status = super::StatusInfo {
+            state: super::ConnState::Connected,
+            destination: Some("host.example:3389".to_owned()),
+            width: Some(1920),
+            height: Some(1080),
+            message: None,
+            credentials_loaded: false,
+            untrusted_certificate: None,
+            frame_number: Some(7),
+            session_id: None,
+        };
+        let encoded = encode_vec(&status).expect("encode status");
+        assert_eq!(decode::<super::StatusInfo>(&encoded).expect("decode status"), status);
+
+        let legacy_len = encoded.len() - 1 /* session_id presence */ - 1 /* presence */ - 8 /* frame_number */;
+        assert_eq!(
+            decode::<super::StatusInfo>(&encoded[..legacy_len]).expect("decode legacy status"),
+            super::StatusInfo {
+                frame_number: None,
+                session_id: None,
+                ..status
+            }
+        );
+    }
+
+    // oracle: mutant a status decoder that requires the session number, rejecting an older daemon's reply
+    #[test]
+    fn status_decodes_legacy_reply_without_session_id() {
+        let status = super::StatusInfo {
+            state: super::ConnState::Connected,
+            destination: Some("host.example:3389".to_owned()),
+            width: None,
+            height: None,
+            message: None,
+            credentials_loaded: false,
+            untrusted_certificate: None,
+            frame_number: Some(7),
+            session_id: Some(3),
+        };
+        let encoded = encode_vec(&status).expect("encode status");
+        assert_eq!(decode::<super::StatusInfo>(&encoded).expect("decode status"), status);
+
+        let legacy_len = encoded.len() - 1 /* presence */ - 8 /* session_id */;
+        assert_eq!(
+            decode::<super::StatusInfo>(&encoded[..legacy_len]).expect("decode legacy status"),
+            super::StatusInfo {
+                session_id: None,
+                ..status
+            }
+        );
     }
 
     #[test]
@@ -3380,6 +3999,7 @@ mod tests {
         assert!(decode::<Request>(&[40, 1, 0, 0x1D]).is_err());
     }
 
+    // oracle: mutant a status decoder that requires the certificate presence byte, rejecting an older daemon's reply
     #[test]
     fn status_decodes_legacy_reply_without_certificate_presence() {
         let status = super::StatusInfo {
@@ -3390,9 +4010,12 @@ mod tests {
             message: None,
             credentials_loaded: false,
             untrusted_certificate: None,
+            frame_number: None,
+            session_id: None,
         };
         let mut legacy = encode_vec(&status).expect("encode status");
-        assert_eq!(legacy.pop(), Some(0));
+        assert_eq!(legacy.pop(), Some(0), "frame number presence");
+        assert_eq!(legacy.pop(), Some(0), "certificate presence");
         assert_eq!(
             decode::<super::StatusInfo>(&legacy).expect("decode legacy status"),
             status
@@ -3766,6 +4389,26 @@ mod rdpei_request_tests {
     }
 
     #[test]
+    // oracle: spec MS-RDPEI §2.2.3.7.1.1 permits nonzero device IDs when multipen is negotiated.
+    fn pen_conversion_preserves_device_id_for_channel_negotiation() {
+        let mut contact = pen_contact(pen_contact_flags(
+            PenContactFlags::DOWN | PenContactFlags::INRANGE | PenContactFlags::INCONTACT,
+        ));
+        contact.device_id = 11;
+        let result = pen_event_from_request(
+            0,
+            vec![PenFrameRequest {
+                frame_offset: 0,
+                contacts: vec![contact],
+            }],
+        );
+        assert!(
+            matches!(result, Ok(ref event) if event.frames[0].contacts[0].device_id == 11),
+            "stateless conversion discarded the pen identity: {result:?}"
+        );
+    }
+
+    #[test]
     fn pen_event_rejects_empty_frames_and_contacts() {
         assert!(pen_event_from_request(0, Vec::new()).is_err());
         assert!(
@@ -3780,8 +4423,9 @@ mod rdpei_request_tests {
         );
     }
 
+    // oracle: spec MS-RDPEI §2.2.3.7.1.1 lists the only permitted contact flag combinations.
     #[test]
-    fn pen_event_rejects_illegal_unknown_flags_and_device_id() {
+    fn pen_event_rejects_illegal_and_unknown_flags() {
         assert!(
             pen_event_from_request(
                 0,
@@ -3798,20 +4442,6 @@ mod rdpei_request_tests {
                 vec![PenFrameRequest {
                     frame_offset: 0,
                     contacts: vec![pen_contact(0x0040)], // unknown bit
-                }],
-            )
-            .is_err()
-        );
-        let mut nonzero_device = pen_contact(pen_contact_flags(
-            PenContactFlags::DOWN | PenContactFlags::INRANGE | PenContactFlags::INCONTACT,
-        ));
-        nonzero_device.device_id = 1;
-        assert!(
-            pen_event_from_request(
-                0,
-                vec![PenFrameRequest {
-                    frame_offset: 0,
-                    contacts: vec![nonzero_device],
                 }],
             )
             .is_err()

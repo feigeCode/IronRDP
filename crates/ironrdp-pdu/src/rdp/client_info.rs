@@ -7,6 +7,7 @@ use ironrdp_core::{
 };
 use num_derive::FromPrimitive;
 use num_traits::FromPrimitive as _;
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use crate::utils;
 use crate::utils::CharacterSet;
@@ -42,6 +43,11 @@ const SESSION_ID_SIZE: usize = 4;
 const PERFORMANCE_FLAGS_SIZE: usize = 4;
 const RECONNECT_COOKIE_LENGTH_SIZE: usize = 2;
 const BIAS_SIZE: usize = 4;
+const RESERVED_SIZE: usize = 2;
+const DYNAMIC_DST_TIME_ZONE_KEY_NAME_LENGTH_SIZE: usize = 2;
+const DYNAMIC_DAYLIGHT_TIME_DISABLED_SIZE: usize = 2;
+/// Largest `cbDynamicDSTTimeZoneKeyName` that [MS-RDPBCGR] 2.2.1.11.1.1.1 allows.
+const DYNAMIC_DST_TIME_ZONE_KEY_NAME_MAX_SIZE: usize = 254;
 
 /// [2.2.1.11.1.1] Info Packet (TS_INFO_PACKET)
 ///
@@ -50,6 +56,13 @@ const BIAS_SIZE: usize = 4;
 #[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 pub struct ClientInfo {
     pub credentials: Credentials,
+    /// Opaque password cookie sent verbatim in the `Password` field instead of `credentials.password`.
+    ///
+    /// A Server Redirection PDU can carry such a cookie for the target server ([MS-RDPBCGR] 2.2.13.1).
+    /// Decoding fills it when the `Password` field is not valid text.
+    ///
+    /// [MS-RDPBCGR]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/
+    pub password_cookie: Option<PasswordCookie>,
     pub code_page: u32,
     pub flags: ClientInfoFlags,
     pub compression_type: CompressionType,
@@ -60,6 +73,14 @@ pub struct ClientInfo {
 
 impl ClientInfo {
     const NAME: &'static str = "ClientInfo";
+
+    /// Length of the `Password` field, excluding its null terminator.
+    fn password_len(&self, character_set: CharacterSet) -> usize {
+        match &self.password_cookie {
+            Some(cookie) => cookie.0.len(),
+            None => string_len(self.credentials.password.as_str(), character_set),
+        }
+    }
 
     pub const FIXED_PART_SIZE: usize = CODE_PAGE_SIZE
         + FLAGS_SIZE
@@ -92,9 +113,7 @@ impl Encode for ClientInfo {
         dst.write_u16(cast_length!(
             "username length",
             string_len(self.credentials.username.as_str(), character_set), in: dst)?);
-        dst.write_u16(cast_length!(
-            "password length",
-            string_len(self.credentials.password.as_str(), character_set), in: dst)?);
+        dst.write_u16(cast_length!("password length", self.password_len(character_set), in: dst)?);
         dst.write_u16(cast_length!(
             "alternate shell length",
             string_len(self.alternate_shell.as_str(), character_set), in: dst)?);
@@ -104,7 +123,13 @@ impl Encode for ClientInfo {
 
         utils::write_string_to_cursor(dst, domain.as_str(), character_set, true)?;
         utils::write_string_to_cursor(dst, self.credentials.username.as_str(), character_set, true)?;
-        utils::write_string_to_cursor(dst, self.credentials.password.as_str(), character_set, true)?;
+        match &self.password_cookie {
+            Some(cookie) => {
+                dst.write_slice(&cookie.0);
+                write_padding!(dst, usize::from(character_set.as_u16()));
+            }
+            None => utils::write_string_to_cursor(dst, self.credentials.password.as_str(), character_set, true)?,
+        }
         utils::write_string_to_cursor(dst, self.alternate_shell.as_str(), character_set, true)?;
         utils::write_string_to_cursor(dst, self.work_dir.as_str(), character_set, true)?;
 
@@ -134,7 +159,7 @@ impl Encode for ClientInfo {
             + WORK_DIR_LENGTH_SIZE
             + string_len(domain.as_str(), character_set)
                 + string_len(self.credentials.username.as_str(), character_set)
-                + string_len(self.credentials.password.as_str(), character_set)
+                + self.password_len(character_set)
                 + string_len(self.alternate_shell.as_str(), character_set)
                 + string_len(self.work_dir.as_str(), character_set)
             + usize::from(character_set.as_u16()) * 5 // null terminator
@@ -176,7 +201,17 @@ impl<'de> Decode<'de> for ClientInfo {
 
         let domain = utils::decode_string(src.read_slice(domain_size), character_set, true)?;
         let username = utils::decode_string(src.read_slice(user_name_size), character_set, true)?;
-        let password = utils::decode_string(src.read_slice(password_size), character_set, true)?;
+        let password_field = src.read_slice(password_size);
+        let raw_password = &password_field[..password_size - nt];
+        // A password cookie is opaque binary data. The field holds a password only when its text encodes back to the
+        // same bytes: a cookie can contain null code units, invalid text, or end with its own null terminator.
+        let (password, password_cookie) =
+            match utils::decode_string(password_field, character_set, true).map(Zeroizing::new) {
+                Ok(mut password) if is_encoded_text(raw_password, &password, character_set) => {
+                    (core::mem::take(&mut *password), None)
+                }
+                _ => (String::new(), Some(PasswordCookie(raw_password.to_vec()))),
+            };
 
         let domain = if domain.is_empty() { None } else { Some(domain) };
         let credentials = Credentials {
@@ -192,6 +227,7 @@ impl<'de> Decode<'de> for ClientInfo {
 
         Ok(Self {
             credentials,
+            password_cookie,
             code_page,
             flags,
             compression_type,
@@ -202,7 +238,19 @@ impl<'de> Decode<'de> for ClientInfo {
     }
 }
 
-#[derive(Clone, PartialEq, Eq)]
+/// Opaque password cookie, such as the one a Server Redirection PDU provides for the target server.
+#[derive(Clone, PartialEq, Eq, Zeroize, ZeroizeOnDrop)]
+#[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
+pub struct PasswordCookie(pub Vec<u8>);
+
+impl fmt::Debug for PasswordCookie {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // NOTE: do not show the secret.
+        f.debug_struct("PasswordCookie").field("len", &self.0.len()).finish()
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, Zeroize, ZeroizeOnDrop)]
 #[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 pub struct Credentials {
     pub username: String,
@@ -462,7 +510,7 @@ pub struct ExtendedClientOptionalInfo {
     performance_flags: Option<PerformanceFlags>,
     reconnect_cookie: Option<[u8; RECONNECT_COOKIE_LEN]>,
     auto_reconnect: Option<ClientAutoReconnect>,
-    // other fields are read by RdpVersion::Ten+
+    dynamic_time_zone: Option<DynamicTimeZone>,
 }
 
 impl fmt::Debug for ExtendedClientOptionalInfo {
@@ -478,6 +526,7 @@ impl fmt::Debug for ExtendedClientOptionalInfo {
             .field("session_id", &self.session_id)
             .field("performance_flags", &self.performance_flags)
             .field("auto_reconnect", &self.auto_reconnect)
+            .field("dynamic_time_zone", &self.dynamic_time_zone)
             .finish_non_exhaustive()
     }
 }
@@ -514,6 +563,11 @@ impl ExtendedClientOptionalInfo {
     pub fn auto_reconnect(&self) -> Option<&ClientAutoReconnect> {
         self.auto_reconnect.as_ref()
     }
+
+    /// The client's Dynamic DST time zone, if supplied.
+    pub fn dynamic_time_zone(&self) -> Option<&DynamicTimeZone> {
+        self.dynamic_time_zone.as_ref()
+    }
 }
 
 impl Encode for ExtendedClientOptionalInfo {
@@ -529,9 +583,28 @@ impl Encode for ExtendedClientOptionalInfo {
         if let Some(performance_flags) = self.performance_flags {
             dst.write_u32(performance_flags.bits());
         }
+        // The dynamic time zone fields follow `cbAutoReconnectCookie`, which is then present even without a cookie.
         if let Some(reconnect_cookie) = self.reconnect_cookie {
             dst.write_u16(u16::try_from(RECONNECT_COOKIE_LEN).expect("RECONNECT_COOKIE_LEN fit into u16"));
             dst.write_array(reconnect_cookie);
+        } else if self.dynamic_time_zone.is_some() {
+            dst.write_u16(0);
+        }
+        if let Some(dynamic_time_zone) = &self.dynamic_time_zone {
+            let key_name = utils::to_utf16_bytes(&dynamic_time_zone.key_name);
+            if DYNAMIC_DST_TIME_ZONE_KEY_NAME_MAX_SIZE < key_name.len() {
+                return Err(invalid_field_err!(
+                    "cbDynamicDSTTimeZoneKeyName",
+                    "time zone key name is too long",
+                    in: dst
+                ));
+            }
+
+            dst.write_u16(0); // reserved1
+            dst.write_u16(0); // reserved2
+            dst.write_u16(cast_length!("cbDynamicDSTTimeZoneKeyName", key_name.len(), in: dst)?);
+            dst.write_slice(&key_name);
+            dst.write_u16(u16::from(dynamic_time_zone.daylight_time_disabled));
         }
 
         Ok(())
@@ -555,6 +628,15 @@ impl Encode for ExtendedClientOptionalInfo {
         }
         if self.reconnect_cookie.is_some() {
             size += RECONNECT_COOKIE_LENGTH_SIZE + RECONNECT_COOKIE_LEN;
+        } else if self.dynamic_time_zone.is_some() {
+            size += RECONNECT_COOKIE_LENGTH_SIZE;
+        }
+        if let Some(dynamic_time_zone) = &self.dynamic_time_zone {
+            size += RESERVED_SIZE /* reserved1 */
+                + RESERVED_SIZE /* reserved2 */
+                + DYNAMIC_DST_TIME_ZONE_KEY_NAME_LENGTH_SIZE
+                + string_len(&dynamic_time_zone.key_name, CharacterSet::Unicode)
+                + DYNAMIC_DAYLIGHT_TIME_DISABLED_SIZE;
         }
 
         size
@@ -601,14 +683,71 @@ impl<'de> Decode<'de> for ExtendedClientOptionalInfo {
             optional_data.reconnect_cookie = Some(reconnect_cookie);
         }
 
-        if src.len() < 2 * 2 {
+        if src.len() < RESERVED_SIZE * 2 {
             return Ok(optional_data);
         }
         src.read_u16(); // reserved1
         src.read_u16(); // reserved2
 
+        if src.len() < DYNAMIC_DST_TIME_ZONE_KEY_NAME_LENGTH_SIZE {
+            return Ok(optional_data);
+        }
+        let key_name_size = usize::from(src.read_u16());
+        if DYNAMIC_DST_TIME_ZONE_KEY_NAME_MAX_SIZE < key_name_size || key_name_size % 2 != 0 {
+            return Err(invalid_field_err!(
+                "cbDynamicDSTTimeZoneKeyName",
+                "invalid time zone key name size",
+                in: src
+            ));
+        }
+        ensure_size!(in: src, size: key_name_size);
+        let key_name = utils::decode_string(src.read_slice(key_name_size), CharacterSet::Unicode, false)?;
+
+        // The flag is mandatory after the key name, but clients that omit it are tolerated, as FreeRDP does.
+        let daylight_time_disabled = if src.len() < DYNAMIC_DAYLIGHT_TIME_DISABLED_SIZE {
+            false
+        } else {
+            match src.read_u16() {
+                0 => false,
+                1 => true,
+                _ => {
+                    return Err(invalid_field_err!(
+                        "dynamicDaylightTimeDisabled",
+                        "invalid boolean value",
+                        in: src
+                    ));
+                }
+            }
+        };
+        // A client without a key name, such as FreeRDP, still sends the fields, with an empty key name.
+        // The key name has no terminating null, but one sent anyway is dropped, as FreeRDP does.
+        optional_data.dynamic_time_zone = (!key_name.is_empty()).then_some(DynamicTimeZone {
+            key_name,
+            daylight_time_disabled,
+        });
+
         Ok(optional_data)
     }
+}
+
+/// Dynamic DST time zone of the client.
+///
+/// Carries the `cbDynamicDSTTimeZoneKeyName`, `dynamicDSTTimeZoneKeyName` and `dynamicDaylightTimeDisabled` fields of
+/// [2.2.1.11.1.1.1] "Extended Info Packet (TS_EXTENDED_INFO_PACKET)".
+/// A server that supports Dynamic DST applies the time zone stored under this key name rather than the rules in
+/// [`TimezoneInfo`].
+///
+/// [2.2.1.11.1.1.1]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/05ada9e4-a468-494b-8694-eb806a0ecc89
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
+pub struct DynamicTimeZone {
+    /// Windows time zone key name, such as `Eastern Standard Time`.
+    ///
+    /// Encoding fails when the name is longer than 254 bytes in UTF-16.
+    /// An empty name is sent as no key name, which decodes as no dynamic time zone.
+    pub key_name: String,
+    /// Whether Dynamic DST must be disabled in the remote session.
+    pub daylight_time_disabled: bool,
 }
 
 /// [2.2.1.11.1.1.1.1] Time Zone Information (TS_TIME_ZONE_INFORMATION)
@@ -812,6 +951,15 @@ pub enum Month {
     December = 12,
 }
 
+/// Converts a month number, from 1 for January, returning the value back when it names no variant.
+impl TryFrom<u16> for Month {
+    type Error = u16;
+
+    fn try_from(value: u16) -> Result<Self, Self::Error> {
+        Self::from_u16(value).ok_or(value)
+    }
+}
+
 impl Month {
     #[expect(
         clippy::as_conversions,
@@ -835,6 +983,15 @@ pub enum DayOfWeek {
     Saturday = 6,
 }
 
+/// Converts a day of the week, from 0 for Sunday, returning the value back when it names no variant.
+impl TryFrom<u16> for DayOfWeek {
+    type Error = u16;
+
+    fn try_from(value: u16) -> Result<Self, Self::Error> {
+        Self::from_u16(value).ok_or(value)
+    }
+}
+
 impl DayOfWeek {
     #[expect(
         clippy::as_conversions,
@@ -854,6 +1011,17 @@ pub enum DayOfWeekOccurrence {
     Third = 3,
     Fourth = 4,
     Last = 5,
+}
+
+/// Converts an occurrence of a weekday in its month, from 1, with 5 for the last.
+///
+/// Returns the value back when it names no variant.
+impl TryFrom<u16> for DayOfWeekOccurrence {
+    type Error = u16;
+
+    fn try_from(value: u16) -> Result<Self, Self::Error> {
+        Self::from_u16(value).ok_or(value)
+    }
 }
 
 impl DayOfWeekOccurrence {
@@ -953,6 +1121,16 @@ bitflags! {
         const RESERVED2 = 0x0100_0000;
         /// INFO_HIDEF_RAIL_SUPPORTED
         const HIDEF_RAIL_SUPPORTED = 0x0200_0000;
+        /// Set by a client that redirects several local audio endpoints over the `RDPAUDIO_*` dynamic channels.
+        ///
+        /// [MS-RDPBCGR 2.2.1.11.1.1 Info Packet (TS_INFO_PACKET)] does not define this bit, and the name is IronRDP's.
+        /// Windows App 2.0.1747.0 sets it when its `RedirectMultipleAudioDevices` setting is on,
+        /// as recorded in the `ironrdp-rdpaudio` crate's [Overview]; what the server does with it is inferred from that
+        /// setting, not read.
+        ///
+        /// [MS-RDPBCGR 2.2.1.11.1.1 Info Packet (TS_INFO_PACKET)]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/732394f5-e2b5-4ac5-8a0a-35345386b0d1
+        /// [Overview]: https://github.com/Devolutions/IronRDP/blob/master/crates/ironrdp-rdpaudio/PROTOCOL.md#overview
+        const MULTIPLE_AUDIO_DEVICES = 0x0400_0000;
     }
 }
 
@@ -976,6 +1154,17 @@ impl CompressionType {
     }
 }
 
+/// Whether `encoded` is exactly `value` in `character_set`, without a null terminator.
+fn is_encoded_text(encoded: &[u8], value: &str, character_set: CharacterSet) -> bool {
+    match character_set {
+        CharacterSet::Ansi => encoded == value.as_bytes(),
+        CharacterSet::Unicode => encoded
+            .iter()
+            .copied()
+            .eq(value.encode_utf16().flat_map(u16::to_le_bytes)),
+    }
+}
+
 fn string_len(value: &str, character_set: CharacterSet) -> usize {
     match character_set {
         CharacterSet::Ansi => value.len(),
@@ -990,7 +1179,8 @@ pub mod builder {
     use ironrdp_core::{Decode as _, ReadCursor};
 
     use super::{
-        ClientAutoReconnect, ExtendedClientOptionalInfo, PerformanceFlags, RECONNECT_COOKIE_LEN, TimezoneInfo,
+        ClientAutoReconnect, DynamicTimeZone, ExtendedClientOptionalInfo, PerformanceFlags, RECONNECT_COOKIE_LEN,
+        TimezoneInfo,
     };
 
     pub struct ExtendedClientOptionalInfoBuilderStateSetTimeZone;
@@ -1012,6 +1202,13 @@ pub mod builder {
     impl<State> ExtendedClientOptionalInfoBuilder<State> {
         pub fn build(self) -> ExtendedClientOptionalInfo {
             self.inner
+        }
+
+        /// Sets the Dynamic DST time zone, which follows the auto-reconnect cookie on the wire whichever is set first.
+        #[must_use]
+        pub fn dynamic_time_zone(mut self, dynamic_time_zone: DynamicTimeZone) -> Self {
+            self.inner.dynamic_time_zone = Some(dynamic_time_zone);
+            self
         }
     }
 
@@ -1086,7 +1283,11 @@ pub mod builder {
 mod tests {
     use ironrdp_core::{Decode as _, ReadCursor, decode, encode_vec};
 
-    use super::{ClientAutoReconnect, ExtendedClientOptionalInfo, PerformanceFlags, TimezoneInfo};
+    use zeroize::Zeroize as _;
+
+    use super::{
+        ClientAutoReconnect, Credentials, ExtendedClientOptionalInfo, PasswordCookie, PerformanceFlags, TimezoneInfo,
+    };
 
     fn reconnect_cookie() -> [u8; 28] {
         let mut cookie = [0; 28];
@@ -1133,6 +1334,7 @@ mod tests {
             performance_flags: Some(PerformanceFlags::default()),
             reconnect_cookie: Some(cookie),
             auto_reconnect: Some(parsed.clone()),
+            dynamic_time_zone: None,
         };
 
         // 0xA5 renders as `165` in the derived byte-slice output.
@@ -1157,6 +1359,7 @@ mod tests {
             performance_flags: Some(PerformanceFlags::default()),
             reconnect_cookie: Some(reconnect_cookie),
             auto_reconnect: None,
+            dynamic_time_zone: None,
         };
 
         let decoded: ExtendedClientOptionalInfo = decode(&encode_vec(&optional_info).unwrap()).unwrap();
@@ -1177,5 +1380,28 @@ mod tests {
             optional_info.auto_reconnect().map(|packet| packet.logon_id),
             Some(0x1234_5678)
         );
+    }
+
+    // oracle: regression #2219
+    #[test]
+    fn credentials_and_password_cookies_zeroize() {
+        wiped_on_drop::<Credentials>();
+        wiped_on_drop::<PasswordCookie>();
+
+        let mut credentials = Credentials {
+            username: "user".to_owned(),
+            password: "secret".to_owned(),
+            domain: Some("domain".to_owned()),
+        };
+        credentials.zeroize();
+        assert!(credentials.password.is_empty());
+
+        let mut cookie = PasswordCookie(vec![0x5a; 16]);
+        cookie.zeroize();
+        assert!(cookie.0.is_empty());
+
+        return;
+
+        fn wiped_on_drop<T: zeroize::ZeroizeOnDrop>() {}
     }
 }

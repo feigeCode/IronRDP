@@ -34,7 +34,7 @@ Override with `--endpoint <PATH-OR-PIPE>` on any subcommand.
 
 ## Lifecycle
 
-- `daemon start [--foreground] [--overlay FILE] [--prop KEY:TYPE:VALUE]... [--skip-certificate-check] [--rdpdr-drive NAME=VOLUME_ROOT]... [--smartcard]`
+- `daemon start [--foreground] [--overlay FILE] [--prop KEY:TYPE:VALUE]... [--skip-certificate-check] [--rdpdr-download-dir DIRECTORY] [--rdpdr-drive NAME=VOLUME_ROOT]... [--smartcard]`
                                  Start the default daemon in the background and wait for readiness.
                                  `--foreground` runs it in this terminal instead; `daemon-start`
                                  remains a legacy foreground alias.
@@ -51,6 +51,23 @@ Override with `--endpoint <PATH-OR-PIPE>` on any subcommand.
                                  and wait for termination. The daemon keeps running.
                                  `--server` is a safety check against disconnecting a different
                                  destination, not a way to select among multiple sessions.
+- `session info [--format human|json|ndjson]`
+                                 Report what the server sent about the session: the remote session
+                                 ID, whether the logon completed, the network characteristics it
+                                 measured (round-trip times in ms, bandwidth in kbps), its monitor
+                                 layout (inclusive right and bottom, `primary` marked), and the
+                                 last logon error, warning or status. A fact the server has not
+                                 sent is absent (`null` in JSON), except that the logon reads as
+                                 not completed until the server's logon notification arrives. A
+                                 redirection or a resize that falls back to a new connection
+                                 clears them all.
+- `session logoff [--timeout-secs N]`
+                                 Log the user off the remote session, ending it on the host instead of
+                                 leaving it disconnected. Requires Devolutions Agent (the NOW agent) in
+                                 the remote session; RDP itself cannot request a logoff. Waits up to N
+                                 seconds (default 60) for the host to end the session, and fails unless
+                                 the host gives a logoff reason; an application with unsaved work can
+                                 block sign-out.
 - `daemon-start [--overlay FILE] [--prop KEY:TYPE:VALUE]... [--skip-certificate-check] [--rdpdr-drive NAME=VOLUME_ROOT]... [--smartcard]`
                                  Legacy foreground alias for `daemon start --foreground`. `--overlay`
                                  preloads a .rdp file as an overlay applied to every `connect`
@@ -87,7 +104,7 @@ Override with `--endpoint <PATH-OR-PIPE>` on any subcommand.
                                  Path: `%APPDATA%\ironrdp-agent\known_certificates` (Windows) or
                                  `~/.config/ironrdp-agent/known_certificates`; override with
                                  `IRONRDP_AGENT_KNOWN_CERTIFICATES`.
-- `connect [--no-prompt] [--no-auto-start|--auto-start] [--rdp-file F] [--prop KEY:TYPE:VALUE]... [--server H[:PORT]] [-u USER] [-p PASS] [-d DOMAIN] [--vmconnect VM_ID] [--vmconnect-basic] [--vmconnect-current-user] [--sandbox-id ID] [--sandbox-pipe PATH] [--log-directive D]`
+- `connect [--no-prompt] [--wait] [--no-auto-start|--auto-start] [--rdp-file F] [--prop KEY:TYPE:VALUE]... [--server H[:PORT]] [-u USER] [-p PASS] [-d DOMAIN] [--remote-guard [negotiate|ntlm|kerberos]] [--vmconnect VM_ID] [--vmconnect-basic] [--vmconnect-current-user] [--hvsocket-service-id GUID] [--wslg-shared-memory-path DIRECTORY] [--plugin NAME]... [--sandbox-id ID] [--sandbox-pipe PATH] [--log-directive D]`
                                  Merge an optional .rdp file with CLI overrides into one config and
                                  open a session. The default daemon starts automatically when absent;
                                  `--no-auto-start` requires it to be running. An explicit
@@ -95,6 +112,9 @@ Override with `--endpoint <PATH-OR-PIPE>` on any subcommand.
                                  `--backend active-x` never auto-starts.
                                  Always use `--no-prompt` for automation; it returns after the request is accepted.
                                  Otherwise a daemon-backed TTY waits up to 120 seconds for the outcome and may prompt to trust a certificate.
+                                 `--wait` never prompts and returns only when the session ends: success for a graceful end,
+                                 an error when it fails. An active session to the same server and port is waited on instead of refused,
+                                 so a supervisor can restart the command without losing the session.
                                  Precedence (low to high): .rdp file -> `--prop`
                                  overrides -> named flags (`--server`/`-u`/`-p`/`-d`). When those
                                  flags are omitted, `RDP_HOSTNAME`, `RDP_USERNAME`, and
@@ -109,6 +129,17 @@ Override with `--endpoint <PATH-OR-PIPE>` on any subcommand.
                                  (e.g. `ironrdp_connector=trace`) on top of the default `debug`
                                  level; use it to troubleshoot a connection, then read the result
                                  with `query-logs`.
+                                 `--remote-guard` requires experimental RCG support and uses Kerberos for the initial logon without password delegation or NTLM fallback.
+                                 The value mirrors CredSSP package selection: `negotiate` (the default) redirects both Kerberos and outbound NTLMv2 and the remote side picks per connection, while `kerberos` and `ntlm` restrict redirection to one package.
+                                 Property `ironrdp_remote_guard` accepts 0|1|2|3 or the names disabled|negotiate|ntlm|kerberos.
+                                 Requires a remote-guard build, strict TLS validation, and a reachable Kerberos KDC (DNS discovery or kdcproxyurl/kdcproxyname).
+                                 DNS discovery needs a DNS account realm (UPN, or --domain with an unqualified user); for SAM/NetBIOS identities, supply an explicit KDC such as --prop kdcproxyurl:s:tcp://dc.ad.example.test:88.
+                                 Named-pipe RDP, RDCleanPath, VMConnect, and automatic reconnect are unsupported.
+                                 Windows interoperability remains experimental; do not disable certificate checking.
+                                 `--restricted-admin` (property `ironrdp_restricted_admin:i:1`) requires Restricted Admin Mode:
+                                 CredSSP authenticates you (Kerberos or NTLM) but delegates no credentials, so the session
+                                 logs on as the target computer's network identity. The server must allow it
+                                 (DisableRestrictedAdmin=0); it excludes --remote-guard and the ActiveX backend.
                                  On Windows, `--sandbox-id` resolves NamedPipe RDP settings via
                                  WindowsSandboxServer gRPC (create the VM first with `wsb start`).
                                  Sandbox defaults are the base; explicit file/prop/flags override
@@ -121,6 +152,17 @@ Override with `--endpoint <PATH-OR-PIPE>` on any subcommand.
                                  caller's logon token, needs no username or password, and defaults
                                  an omitted server to localhost. Local VMConnect accepts the private
                                  frame-buffer DVC and reads its shared-memory DIB.
+                                 On Windows, `--hvsocket-service-id GUID` connects over a Hyper-V
+                                 socket to that service inside the VM that `--server VM_ID` names,
+                                 as msrdc does for WSLg. It uses standard RDP security and needs no
+                                 username or password.
+                                 `--wslg-shared-memory-path WSL\{VMId}\wslg` presents WSLg's
+                                 RemoteApp windows from shared memory, like msrdc
+                                 `/wslgsharedmemorypath:`; WSLg's compositor needs it when its
+                                 shared memory mount is set up.
+                                 On Windows, `--plugin NAME` loads the dynamic virtual channel plugin
+                                 registered as NAME under the Terminal Server Client OptionalAddIns
+                                 key (current user, then machine), like `mstsc /plugin:NAME`.
 - `gw-forward --gateway HOST[:PORT] (--socks5 | --target HOST:PORT) [--listen ADDR]`
                                  Forward TCP through an RD Gateway without an RDP session.
                                  `--socks5` serves SOCKS5 CONNECT (no auth); `--target` is an
@@ -130,9 +172,18 @@ Override with `--endpoint <PATH-OR-PIPE>` on any subcommand.
                                  The listener defaults to `127.0.0.1`; do not expose unauthenticated SOCKS5 to untrusted networks.
 - `disconnect [--server HOST[:PORT]]`  Alias for `session disconnect`; the optional server
                                  must match the active destination before any disconnect occurs.
-- `status`                       Report connection state, destination, last frame size, and whether
-                                 credentials are preloaded (`credentials loaded: true|false`). Query
-                                 this first to decide whether you must supply a password.
+- `logoff [--timeout-secs N]`    Alias for `session logoff`.
+- `status`                       Report connection state, destination, last frame size and number
+                                 (`frame: N`), and whether credentials are preloaded
+                                 (`credentials loaded: true|false`). Query this first to decide
+                                 whether you must supply a password.
+- `wait-frame --after-frame N [--timeout-ms MS]`
+                                 Wait without polling for a frame numbered above N, then print the
+                                 same report as `status`. Read N from `status` before the action
+                                 whose result you wait for, so a frame that arrives early still
+                                 counts; use 0 to wait for the first frame. Fails (exit 1) when the
+                                 session ends or the timeout (default 30000, at most 60000) elapses
+                                 first, so success always means a newer frame.
 
 ## Inspection
 
@@ -149,6 +200,13 @@ Override with `--endpoint <PATH-OR-PIPE>` on any subcommand.
                                    up to the timeout only when none are available.
 - `rail execute EXECUTABLE [--working-directory DIR] [--arguments ARGS] [--flags FLAGS]`
                                    Queue a bounded, validated RemoteApp launch.
+- `rail windows`                    List the RemoteApp windows the server announced: ID, active marker,
+                                   z-order position, owner, visibility, position, size, and title.
+- `rail window ID activate|close|minimize|maximize|restore`
+                                   Ask the server to act on one announced window (ID decimal or `0x` hex).
+- `rail window ID move --left L --top T --right R --bottom B`
+                                   Move or resize a window; right and bottom are exclusive.
+- `rail window ID command N`       Send a raw `SC_*` system command; unsupported values are rejected.
   All `rail` subcommands accept `--format human|json|ndjson` before the subcommand.
   `json` prints one JSON document; `ndjson` prints one JSON object per returned event or response.
   RAIL event history is bounded to 256 records per connection generation and returns an explicit
@@ -259,25 +317,26 @@ only on explicit request.
 ## NOW remote execution (requires an active, connected RDP session)
 
 The daemon allocates one private `Devolutions::Now::Agent` DVC endpoint for each RDP session. It
-waits lazily for the endpoint only when a NOW request is made: up to 30 seconds for its first
-connection and up to 10 seconds after a worker/transport replacement. `status` and `disconnect`
-remain responsive while it waits.
+negotiates NOW in the background as soon as the remote host opens the channel, and again after
+each closure, because the host abandons a channel whose client stays silent. A NOW request waits
+up to 30 seconds for its first connection and up to 10 seconds after a replacement. `status` and
+`disconnect` remain responsive while it waits.
 
 - `now capabilities`                 Negotiate and print the supported NOW styles.
 - `now run COMMAND [--directory DIR]`
-                                     Submit generic Run and return after local submission. Run is
-                                     intentionally untracked: it has no durable output or result.
+                                     Open a remote file or URI without command-line arguments; return after local submission.
+                                     Run is untracked and has no durable output or result.
 - `now powershell COMMAND [COMMON]`  Execute Windows PowerShell.
 - `now pwsh COMMAND [COMMON]`        Execute PowerShell 7.
 - `now exec process FILE [--parameters ARGS] [COMMON]`
                                      Execute a Windows CreateProcess request.
 - `now exec batch COMMAND [COMMON]`  Execute a Windows batch request.
 
-`COMMON` is `--directory DIR`, `--stdin FILE` (use `-` for the CLI standard input), `--timeout
-SECONDS`, `--detached`, and `--operation-id-file FILE`. The operation-ID file is written after
-local submission and lets later CLI invocations attach, cancel, or send stdin. PowerShell and pwsh
-default to both `-NoProfile` and `-NonInteractive`; use `--profile` and/or `--interactive` only to
-explicitly opt out. Detached commands have no stdin, output, or terminal result.
+`COMMON` is `--directory DIR`, `--stdin FILE` (use `-` for the CLI standard input; under 16 MiB),
+`--timeout SECONDS`, `--detached`, and `--operation-id-file FILE`. The operation-ID file is written
+after local submission and lets later CLI invocations attach, cancel, or send stdin. PowerShell and
+pwsh default to both `-NoProfile` and `-NonInteractive`; use `--profile` and/or `--interactive`
+only to explicitly opt out. Detached commands have no stdin, output, or terminal result.
 
 Tracked commands have one daemon-owned operation at a time. Their stdout and stderr chunks are
 forwarded as raw bytes (not line-buffered) and the CLI returns the remote nonzero exit code
@@ -292,7 +351,9 @@ status`: 8 MiB per operation, 32 terminal operations, and 32 MiB total. Use:
 - `now diagnostics`
 
 Live `now attach` output is bounded. If an attachment cannot keep up, it closes; attach again with
-the last sequence number to resume from retained output.
+the last sequence number to resume from retained output. A session serves at most eight live
+attachments, including the submitting command's own stream, and refuses another until one ends.
+Each `now stdin` call sends at most 1 MiB.
 
 Use `--format human|json|ndjson` with `now` for human-readable output, one JSON result, or JSON
 event lines. JSON output represents raw bytes as byte arrays and is bounded to 8,192 events and

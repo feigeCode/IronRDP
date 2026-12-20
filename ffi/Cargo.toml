@@ -11,20 +11,37 @@ doc = false
 test = false
 doctest = false
 
+[features]
+# Authenticate CredSSP with the Windows SSPI by default on Windows; see `SspiBackend`.
+native-sspi = ["dep:ironrdp-sspi-native"]
+
 [dependencies]
-diplomat = "0.7"
-diplomat-runtime = "0.7"
-ironrdp = { path = "../crates/ironrdp", features = ["session", "connector", "dvc", "svc", "rdpdr", "rdpsnd", "graphics", "input", "cliprdr", "displaycontrol"] }
+diplomat = { git = "https://github.com/Devolutions/diplomat", tag = "0.17.0-devo.3" }
+diplomat-runtime = { git = "https://github.com/Devolutions/diplomat", tag = "0.17.0-devo.3" }
+ironrdp = { path = "../crates/ironrdp", features = ["session", "connector", "dvc", "svc", "rdpdr", "rdpsnd", "graphics", "input", "cliprdr", "displaycontrol", "rdpei"] }
 ironrdp-cliprdr-native.path = "../crates/ironrdp-cliprdr-native"
 ironrdp-dvc-pipe-proxy.path = "../crates/ironrdp-dvc-pipe-proxy"
 ironrdp-core = { path = "../crates/ironrdp-core", features = ["alloc"] }
 ironrdp-vmconnect = { path = "../crates/ironrdp-vmconnect" }
 ironrdp-rdcleanpath.path = "../crates/ironrdp-rdcleanpath"
-sspi = { version = "0.21", features = ["network_client"] }
+ironrdp-rdpeai.path = "../crates/ironrdp-rdpeai"
+sspi = { version = "0.24", features = ["network_client"] }
 thiserror = "2"
 tracing = { version = "0.1", features = ["log"] }
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 anyhow = "1.0"
+
+[target.'cfg(not(target_os = "android"))'.dependencies]
+ironrdp-rdpsnd-native = { path = "../crates/ironrdp-rdpsnd-native", features = ["capture"] }
+
+[target.'cfg(any(windows, target_os = "linux", target_os = "macos"))'.dependencies]
+ironrdp-rdpdr-native.path = "../crates/ironrdp-rdpdr-native"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2-foundation = { version = "0.2", features = ["NSThread"] }
+
+[target.'cfg(windows)'.dependencies]
+ironrdp-sspi-native = { path = "../crates/ironrdp-sspi-native", optional = true }
 
 [target.'cfg(windows)'.build-dependencies]
 embed-resource = "3.0"

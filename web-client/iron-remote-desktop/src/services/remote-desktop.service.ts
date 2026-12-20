@@ -34,6 +34,8 @@ export class RemoteDesktopService {
     private onForceClipboardUpdate?: OnForceClipboardUpdate;
     private onCanvasResized?: OnCanvasResized;
     private onWarningCallback?: OnWarning;
+    // Clipboard initialization warns before the `ready` event, so before the host can register its callback.
+    private pendingWarnings: string[] = [];
     private onClipboardRemoteUpdate?: OnClipboardRemoteUpdate;
     private fileTransferProvider?: FileTransferProvider;
     private cursorHasOverride: boolean = false;
@@ -42,6 +44,9 @@ export class RemoteDesktopService {
     private _autoClipboard: boolean = true;
 
     sessionStartedObservable: Observable<null> = new Observable();
+
+    /// Published when the session ends: shut down, or its run() returned.
+    sessionEndedObservable: Observable<null> = new Observable();
 
     resizeObservable: Observable<ResizeEvent> = new Observable();
 
@@ -61,6 +66,10 @@ export class RemoteDesktopService {
 
     get autoClipboard(): boolean {
         return this._autoClipboard;
+    }
+
+    get clipboardEnabled(): boolean {
+        return this.enableClipboard;
     }
 
     // If set to false, the clipboard will not be enabled and the callbacks will not be registered to the Rust side
@@ -95,6 +104,9 @@ export class RemoteDesktopService {
     /// Callback which is called when the warning event is emitted.
     setOnWarningCallback(callback: OnWarning) {
         this.onWarningCallback = callback;
+        const pending = this.pendingWarnings;
+        this.pendingWarnings = [];
+        pending.forEach((warning) => callback(warning));
     }
 
     /// Callback which is called when the clipboard remote update event is emitted.
@@ -147,8 +159,12 @@ export class RemoteDesktopService {
     }
 
     shutdown() {
+        // Forgotten before it's shut down, so nothing started asynchronously (a clipboard read) reaches it afterwards.
+        const session = this.session;
+        this.session = undefined;
+        this.sessionEndedObservable.publish(null);
         this.fileTransferProvider?.dispose();
-        this.session?.shutdown();
+        session?.shutdown();
     }
 
     mouseButtonState(event: MouseEvent, isDown: boolean, preventDefault: boolean) {
@@ -174,6 +190,7 @@ export class RemoteDesktopService {
         const sessionBuilder = new this.module.SessionBuilder();
 
         sessionBuilder.proxyAddress(config.proxyAddress);
+        sessionBuilder.webSocketProtocols(config.webSocketProtocols ?? []);
         sessionBuilder.destination(config.destination);
         sessionBuilder.serverDomain(config.serverDomain);
         sessionBuilder.password(config.password);
@@ -227,6 +244,10 @@ export class RemoteDesktopService {
                 loggingService.info('Starting the session.');
                 return await session.run();
             } finally {
+                if (this.session === session) {
+                    this.session = undefined;
+                    this.sessionEndedObservable.publish(null);
+                }
                 this.setVisibility(false);
             }
         };
@@ -280,7 +301,11 @@ export class RemoteDesktopService {
     }
 
     emitWarningEvent(data: string): void {
-        this.onWarningCallback?.(data);
+        if (this.onWarningCallback == null) {
+            this.pendingWarnings.push(data);
+            return;
+        }
+        this.onWarningCallback(data);
     }
 
     emitClipboardRemoteUpdateEvent(): void {
@@ -334,8 +359,8 @@ export class RemoteDesktopService {
         }
     }
 
-    invokeExtension(ext: Extension) {
-        this.session?.invokeExtension(ext);
+    invokeExtension(ext: Extension): unknown {
+        return this.session?.invokeExtension(ext);
     }
 
     private releaseAllInputs() {

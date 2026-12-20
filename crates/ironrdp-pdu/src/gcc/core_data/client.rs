@@ -101,10 +101,8 @@ impl Encode for ClientCoreData {
     fn encode(&self, dst: &mut WriteCursor<'_>) -> EncodeResult<()> {
         ensure_size!(in: dst, size: self.size());
 
-        let mut client_name_dst = utils::to_utf16_bytes(self.client_name.as_ref());
-        client_name_dst.resize(CLIENT_NAME_SIZE - 2, 0);
-        let mut ime_file_name_dst = utils::to_utf16_bytes(self.ime_file_name.as_ref());
-        ime_file_name_dst.resize(IME_FILE_NAME_SIZE - 2, 0);
+        let client_name_dst = utf16_field(&self.client_name, CLIENT_NAME_SIZE - 2);
+        let ime_file_name_dst = utf16_field(&self.ime_file_name, IME_FILE_NAME_SIZE - 2);
 
         dst.write_u32(self.version.0);
         dst.write_u16(self.desktop_width);
@@ -131,6 +129,20 @@ impl Encode for ClientCoreData {
     fn size(&self) -> usize {
         Self::FIXED_PART_SIZE + self.optional_data.size()
     }
+}
+
+/// Encodes `value` as UTF-16, cut or padded to `len` bytes.
+///
+/// INVARIANT: the last UTF-16 unit is never an unpaired high surrogate.
+fn utf16_field(value: &str, len: usize) -> Vec<u8> {
+    let mut dst = utils::to_utf16_bytes(value);
+    dst.resize(len, 0);
+    if let Some(unit) = dst.chunks_exact_mut(2).next_back() {
+        if matches!(unit, [_, 0xD8..=0xDB]) {
+            unit.fill(0);
+        }
+    }
+    dst
 }
 
 impl<'de> Decode<'de> for ClientCoreData {
@@ -450,11 +462,13 @@ impl<'de> Decode<'de> for ClientCoreOptionalData {
 
         optional_data.desktop_physical_width = Some(try_or_return!(src.try_read_u32(), optional_data));
         // physical height must be present, if the physical width is present
+        ensure_size!(in: src, size: DESKTOP_PHYSICAL_HEIGHT_SIZE);
         optional_data.desktop_physical_height = Some(src.read_u32());
 
         optional_data.desktop_orientation = Some(try_or_return!(src.try_read_u16(), optional_data));
         optional_data.desktop_scale_factor = Some(try_or_return!(src.try_read_u32(), optional_data));
         // device scale factor must be present, if the desktop scale factor is present
+        ensure_size!(in: src, size: DEVICE_SCALE_FACTOR_SIZE);
         optional_data.device_scale_factor = Some(src.read_u32());
 
         Ok(optional_data)
@@ -612,6 +626,16 @@ impl ConnectionType {
     )]
     fn as_u8(self) -> u8 {
         self as u8
+    }
+
+    /// Converts a specified `connectionType` value (1 through 7), rejecting 0 (`NotUsed`) and unknown values.
+    pub fn from_specified(value: u8) -> Option<Self> {
+        Self::from_u8(value).filter(|connection_type| *connection_type != Self::NotUsed)
+    }
+
+    /// Returns the `connectionType` value, or `None` for [`NotUsed`](Self::NotUsed).
+    pub fn specified_value(self) -> Option<u8> {
+        (self != Self::NotUsed).then(|| self.as_u8())
     }
 }
 

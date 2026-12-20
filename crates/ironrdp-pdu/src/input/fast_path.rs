@@ -52,7 +52,8 @@ impl Encode for FastPathInputHeader {
 
     fn size(&self) -> usize {
         let num_events_length = if self.num_events < 16 { 0 } else { 1 };
-        Self::FIXED_PART_SIZE + per::sizeof_length(self.data_length + num_events_length + 1) + num_events_length
+        let header = Self::FIXED_PART_SIZE + num_events_length;
+        header + per::sizeof_length(header + 1 /* length1 */ + self.data_length)
     }
 }
 
@@ -77,7 +78,14 @@ impl<'de> Decode<'de> for FastPathInputHeader {
             0
         };
 
-        let data_length = usize::from(length) - sizeof_length - 1 - num_events_length;
+        let header_length = sizeof_length + Self::FIXED_PART_SIZE + num_events_length;
+        let data_length = usize::from(length).checked_sub(header_length).ok_or_else(|| {
+            invalid_field_err!(
+                "fastPathLength",
+                "length is smaller than the Fast-Path input header",
+                in: src
+            )
+        })?;
 
         Ok(FastPathInputHeader {
             flags,
@@ -158,10 +166,14 @@ impl Encode for FastPathInputEvent {
             FastPathInputEvent::MouseEventEx(pdu) => {
                 pdu.encode(dst)?;
             }
+            FastPathInputEvent::MouseEventRel(pdu) => {
+                pdu.encode(dst)?;
+            }
             FastPathInputEvent::QoeEvent(stamp) => {
                 dst.write_u32(*stamp);
             }
-            _ => {}
+            // The flags live in the event header.
+            FastPathInputEvent::SyncEvent(_) => {}
         };
 
         Ok(())

@@ -7,7 +7,10 @@ const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
 const { createRequire } = require("node:module");
 const test = require("node:test");
 const assert = require("node:assert/strict");
-const { SIZE_LABELS, addedLinesByPath, analyzeFiles, parseLabelerRules } = require("./deterministic-analysis");
+const {
+  SIZE_LABELS, addedLinesByPath, analyzeFiles, isGovernedByIntent, parseLabelerRules, readChangeContents,
+  resolveMergeBase,
+} = require("./deterministic-analysis");
 const { SCHEMA_VERSION: CLASSIFIER_SCHEMA_VERSION, validateClassifier } = require("./validate-classifier");
 const { validateCandidateReview } = require("./validate-candidate-review");
 const {
@@ -15,7 +18,9 @@ const {
   validateFinalReview, validateNormalizedFinalReview,
 } = require("./validate-final-review");
 const { buildSpecialistAggregate, validateReviewGate, validateSpecialistRun } = require("./review-pipeline");
-const { resolveReviewerRoute, validateReviewerRoute } = require("./routing");
+const {
+  MAXIMUM_CANDIDATES, REVIEWER_ORDER, SPECIALIST_FINDING_LIMITS, resolveReviewerRoute, validateReviewerRoute,
+} = require("./routing");
 const {
   ACTOR_LABELS, AI_COUNTS, FAILURE_LABEL, resolveClassificationState, resolveReviewState,
   reviewCount, reviewOutcome, reviewPolicyEligible, OVERLAP_MARKER,
@@ -34,6 +39,7 @@ const {
   StalePolicyError, applyLabels, escapeMarkdown, markerBody, writeState,
 } = require("./write-state");
 const { forkRateLimit } = require("./fork-rate-limit");
+const { RETRY_DELAYS_MS, retryTransientRequests } = require("./github-retry");
 const { reviewSkipReasons } = require("./review-skip-summary");
 const { renderReviewReport } = require("./review-report-summary");
 const {
@@ -592,13 +598,12 @@ test("trusted output normalizers project strict boundaries and only trim declare
 });
 
 const MAXIMUM_LINUX_ENVIRONMENT_ENTRY_BYTES = 128 * 1024;
-const REVIEWERS = ["protocol", "skeptical", "code-compressor"];
-const REVIEWABLE_REVIEWERS = ["protocol", "skeptical", "code-compressor"];
+const REVIEWERS = REVIEWER_ORDER;
 const MAXIMUM_NUMBER = 2_147_483_647;
 const HIGH_PRECISION_CONFIDENCE = 0.9999999999999999;
 
 function maximumText(length) {
-  const prefix = "😀\"\\";
+  const prefix = "a😀\"\\";
   return prefix + "😀".repeat(length - [...prefix].length);
 }
 
@@ -629,7 +634,7 @@ function maximumCandidate(reviewer, { references = false, escaped = false } = {}
     head_sha: SHA,
     reviewer,
     summary: text(1000),
-    findings: Array.from({ length: 20 }, (_, index) => ({
+    findings: Array.from({ length: SPECIALIST_FINDING_LIMITS[reviewer] }, (_, index) => ({
       id: maximumFindingId(index),
       question: false,
       severity: "high",
@@ -674,7 +679,8 @@ function maximumClassifier({ escaped = false } = {}) {
 function maximumFinalReview({ repeatedSources = false, escaped = false } = {}) {
   const text = escaped ? escapedMaximumText : maximumText;
   const candidates = REVIEWERS.flatMap((reviewer) =>
-    Array.from({ length: 20 }, (_, index) => ({ reviewer, finding_id: maximumFindingId(index) })));
+    Array.from({ length: SPECIALIST_FINDING_LIMITS[reviewer] }, (_, index) =>
+      ({ reviewer, finding_id: maximumFindingId(index) })));
   return {
     head_sha: SHA,
     summary: text(1000),
@@ -695,6 +701,20 @@ function maximumFinalReview({ repeatedSources = false, escaped = false } = {}) {
   };
 }
 
+function reviewExceedingPublicationLimit() {
+  const review = maximumFinalReview();
+  review.summary = "a" + "'".repeat(999);
+  review.findings = review.findings.map((finding, index) => ({
+    ...finding,
+    path: `src/${String(index).padStart(3, "0")}${"'".repeat(293)}`,
+    start_line: null,
+    end_line: null,
+    title: "a" + "'".repeat(199),
+    rationale: "a" + "'".repeat(1199),
+  }));
+  return review;
+}
+
 function maximumSpecialistAggregate() {
   return {
     head_sha: SHA,
@@ -702,7 +722,7 @@ function maximumSpecialistAggregate() {
       reviewer,
       status: "valid",
       summary: "valid",
-      findings: Array.from({ length: 20 }, (_, index) => ({
+      findings: Array.from({ length: SPECIALIST_FINDING_LIMITS[reviewer] }, (_, index) => ({
         id: maximumFindingId(index),
         question: false,
         severity: "high",
@@ -865,12 +885,14 @@ function writeStateScript(workflow = readWorkflow()) {
 
 test("the embedded writer script catches a current-head stale error", async () => {
   const messages = [];
+  const hooks = [];
   let reconciled = 0;
   await new AsyncFunction("core", "github", "context", "require", "process", writeStateScript())(
     { info: (message) => messages.push(message) },
-    {}, { repo: { owner: "Devolutions", repo: "IronRDP" } },
+    { hook: { wrap: (name) => hooks.push(name) } }, { repo: { owner: "Devolutions", repo: "IronRDP" } },
     (name) => {
       if (name === "node:fs") return { readFileSync: () => { throw new Error("no artifact"); } };
+      if (name === "./.github/pr-automation/github-retry") return require("./github-retry");
       if (name === "./.github/pr-automation/write-state") {
         return { writeState: async () => { throw new StaleHeadError(); } };
       }
@@ -888,6 +910,87 @@ test("the embedded writer script catches a current-head stale error", async () =
   );
   assert.equal(messages.includes("Result publication became stale; reconciling lifecycle only"), true);
   assert.equal(reconciled, 1);
+  assert.deepEqual(hooks, ["request"]);
+});
+
+test("transient retries log one shared warning event", async () => {
+  let wrapper;
+  const warnings = [];
+  retryTransientRequests({ hook: { wrap: (name, fn) => { wrapper = fn; } } }, {
+    sleep: async () => {}, warn: (message) => warnings.push(message),
+  });
+  let calls = 0;
+  const options = { method: "GET", url: "/repos/{owner}/{repo}/pulls/{pull_number}" };
+  await wrapper(async () => {
+    calls += 1;
+    if (calls === 1) throw Object.assign(new Error("bad gateway"), { status: 502 });
+    return { status: 200 };
+  }, options);
+  assert.deepEqual(warnings.map((warning) => JSON.parse(warning)), [{
+    event: "pr-automation.github-retry", ...options, status: 502, attempt: 1, delayMs: 1000,
+  }]);
+  const workflow = readWorkflow();
+  assert.equal(workflow.match(/retryTransientRequests\(github, \{ warn: \(message\) => core\.warning\(message\) \}\)/g)?.length, 3);
+  assert.doesNotMatch(workflow, /pr-automation\.github-retry/);
+});
+
+test("the writer retries transient GitHub errors only for idempotent requests", async () => {
+  const transient = (status = 500) => Object.assign(
+    new Error("Unexpected end of JSON input"), { name: "HttpError", status });
+  const run = async (options, failures, { status = 500 } = {}) => {
+    let wrapper;
+    const retries = [];
+    const sleeps = [];
+    retryTransientRequests({ hook: { wrap: (name, fn) => { wrapper = fn; } } }, {
+      sleep: async (ms) => sleeps.push(ms),
+      warn: (message) => {
+        const { event, ...retry } = JSON.parse(message);
+        assert.equal(event, "pr-automation.github-retry");
+        retries.push(retry);
+      },
+    });
+    let calls = 0;
+    const request = async () => {
+      calls += 1;
+      if (calls <= failures) throw transient(status);
+      return { status: 200 };
+    };
+    try {
+      await wrapper(request, options);
+      return { ok: true, calls, sleeps, retries };
+    } catch (error) {
+      return { ok: false, status: error.status, calls, sleeps, retries };
+    }
+  };
+  const addLabels = { method: "POST", url: "/repos/{owner}/{repo}/issues/{issue_number}/labels" };
+  assert.deepEqual(await run(addLabels, 1), {
+    ok: true, calls: 2, sleeps: [1000],
+    retries: [{ ...addLabels, status: 500, attempt: 1, delayMs: 1000 }],
+  });
+  for (const options of [
+    { method: "GET", url: "/repos/{owner}/{repo}/pulls/{pull_number}" },
+    { method: "PATCH", url: "/repos/{owner}/{repo}/check-runs/{check_run_id}" },
+    { method: "DELETE", url: "/repos/{owner}/{repo}/issues/{issue_number}/labels/{name}" },
+  ]) {
+    assert.equal((await run(options, 2, { status: 502 })).ok, true);
+  }
+  const exhausted = await run(addLabels, 10);
+  assert.equal(exhausted.ok, false);
+  assert.equal(exhausted.calls, RETRY_DELAYS_MS.length + 1);
+  assert.deepEqual(exhausted.sleeps, RETRY_DELAYS_MS);
+  for (const url of [
+    "/repos/{owner}/{repo}/issues/{issue_number}/comments",
+    "/repos/{owner}/{repo}/pulls/{pull_number}/reviews",
+    "/repos/{owner}/{repo}/check-runs",
+    "/repos/{owner}/{repo}/dispatches",
+  ]) {
+    assert.deepEqual(await run({ method: "POST", url }, 1),
+      { ok: false, status: 500, calls: 1, sleeps: [], retries: [] }, url);
+  }
+  for (const status of [404, 422]) {
+    assert.deepEqual(await run(addLabels, 1, { status }),
+      { ok: false, status, calls: 1, sleeps: [], retries: [] });
+  }
 });
 
 async function runReviewGateScript({
@@ -957,7 +1060,7 @@ async function runReviewGateScript({
   };
 }
 
-async function runResolveReviewScript({ report, pipelineResult = "success" }) {
+async function runResolveReviewScript({ report, pipelineResult = "success", admissionResult = "success" }) {
   const outputs = new Map();
   const summary = [];
   const rawReview = {
@@ -988,7 +1091,7 @@ async function runResolveReviewScript({ report, pipelineResult = "success" }) {
     summary: {
       addHeading: () => core.summary,
       addRaw: (value) => { summary.push(value); return core.summary; },
-      addList: () => core.summary,
+      addList: (items) => { summary.push(...items); return core.summary; },
       write: async () => {},
     },
   };
@@ -1019,6 +1122,7 @@ async function runResolveReviewScript({ report, pipelineResult = "success" }) {
     }),
     REVIEW_GATE_RESULT: "success", FORK_RATE_LIMIT: JSON.stringify({ status: "allowed" }),
     FORK_RATE_LIMIT_RESULT: "success", REVIEWER_REASON: "", REVIEW_PIPELINE_RESULT: pipelineResult,
+    REVIEW_ADMISSION_RESULT: admissionResult,
     FORCE: "false", LABELS: JSON.stringify(["risk/low"]), REVIEW_MARKER_ID: "123",
     SUMMARY_URL: "https://github.example/actions/runs/123",
   } };
@@ -1034,10 +1138,14 @@ test("reusable review keeps inherited secrets inside the trusted workflow", () =
 
   assert.match(caller, /uses: \.\/\.github\/workflows\/review-pipeline\.yml/);
   assert.match(caller, /secrets: inherit/);
-  for (const name of ["specialists", "general"]) {
-    const job = workflowJob(reviewWorkflow, name);
+  for (const job of [
+    workflowJob(readWorkflow(), "classifier"),
+    workflowJob(reviewWorkflow, "specialists"),
+    workflowJob(reviewWorkflow, "general"),
+  ]) {
+    assert.match(job, /^\s*base-url: https:\/\/openrouter\.ai\/api\/v1\s*$/m);
     assert.match(job, /environment: llm-providers/);
-    assert.match(job, /api-key: \$\{\{ secrets\.HELMCODE_GLM_API_KEY \}\}/);
+    assert.match(job, /api-key: \$\{\{ secrets\.OPENROUTER_API_KEY \}\}/);
   }
   assert.match(reviewWorkflow, /WORKFLOW_SHA: \$\{\{ github\.workflow_sha \}\}/);
   assert.match(reviewWorkflow,
@@ -1062,6 +1170,7 @@ test("automatic review requires exact-head CI and only reruns after a later push
     "utf8",
   ));
   assert.equal(classifierConfig.max_request_retries, 4);
+  assert.equal(classifierConfig.max_output_repair_attempts, 2);
   assert.equal(classifierConfig.stage_timeout_ms, 1_800_000);
   assert.equal(classifierConfig.stream_idle_timeout_ms, 300_000);
   assert.doesNotMatch(classifier, /max-request-retries:/);
@@ -1079,13 +1188,8 @@ test("automatic review requires exact-head CI and only reruns after a later push
     /ok: classificationCheck && ciGreen && nextReviewEligible && policyEligible/);
   assert.match(reviewPipeline, /review-gate\.outputs\.eligible == 'true'/);
   assert.match(reviewPipeline, /needs\.resolve-pr\.outputs\.force == 'true'/);
-  const resolvePrJob = workflowJob(workflow, "resolve-pr");
-  assert.match(resolvePrJob, /"classifier-lane", result\.prNumber \? \(Number\(result\.prNumber\) % 4\) \+ 1 : ""/);
-  assert.match(resolvePrJob, /"reviewer-pipeline-lane", result\.prNumber \? \(Number\(result\.prNumber\) % 7\) \+ 1 : ""/);
-  assert.match(resolvePrJob, /reviewer-pipeline-lane: \$\{\{ steps\.resolve\.outputs\.reviewer-pipeline-lane \}\}/);
-  assert.match(reviewPipeline, /group: llm-reviewer-pipeline-\$\{\{ needs\.resolve-pr\.outputs\.reviewer-pipeline-lane \}\}/);
-  assert.doesNotMatch(reviewPipeline, /fromJSON\(needs\.resolve-pr\.outputs\.pr-number\) %/);
-  assert.doesNotMatch(reviewPipeline, /group: llm-reviewer-pipeline\n/);
+  assert.doesNotMatch(classifier, /concurrency:/);
+  assert.doesNotMatch(reviewPipeline, /concurrency:/);
   assert.match(reviewGate, /required-reviewers: \$\{\{ steps\.gate\.outputs\.required-reviewers \}\}/);
   assert.match(reviewPipeline, /required-reviewers: \$\{\{ needs\.review-gate\.outputs\.required-reviewers \}\}/);
   assert.match(reviewPipeline, /actions: read/);
@@ -1111,7 +1215,8 @@ test("automatic review requires exact-head CI and only reruns after a later push
   assert.match(reviewState,
     /SUMMARY_URL: \$\{\{ github\.server_url \}\}\/\$\{\{ github\.repository \}\}\/actions\/runs\/\$\{\{ github\.run_id \}\}/);
   assert.match(reviewState, /addHeading\("Automated review skipped"\)/);
-  assert.match(reviewState, /reviewAttempted: \["success", "failure"\]\.includes/);
+  assert.match(reviewState,
+    /reviewAttempted: admissionFailed \|\|\s+\["success", "failure"\]\.includes/);
   assert.match(workflow, /types: \[requested, in_progress, completed\]/);
   assert.match(workflow, /converted_to_draft, closed/);
   assert.match(workflow, /reconcileLifecycle/);
@@ -1514,9 +1619,11 @@ test("resolve review state renders bounded stage diagnostics in the check and su
   assert.doesNotMatch(missing.state.check.summary, /no usable report/);
   assert.match(missing.state.check.summary, /unavailable/);
 
+  // Every stage beyond the specialists plus four pipeline stages is omitted from the check.
+  const stageCount = REVIEWER_ORDER.length + 4 + 9;
   const bounded = renderReviewReport({
     report: {
-      stages: Array.from({ length: 16 }, (_, index) => ({
+      stages: Array.from({ length: stageCount }, (_, index) => ({
         id: `stage-${index}-${"'".repeat(300)}`, status: "failed",
         reason: "'".repeat(300), category: "retry-declined",
         metrics: {
@@ -1534,8 +1641,8 @@ test("resolve review state renders bounded stage diagnostics in the check and su
   });
   assert.ok(Buffer.byteLength(bounded.checkSummary) < 65_535);
   assert.match(bounded.checkSummary, /9 omitted to bound output/);
-  assert.doesNotMatch(bounded.checkSummary, /stage-15-/);
-  assert.match(bounded.workflowSummary, /stage-15-/);
+  assert.doesNotMatch(bounded.checkSummary, new RegExp(`stage-${stageCount - 1}-`));
+  assert.match(bounded.workflowSummary, new RegExp(`stage-${stageCount - 1}-`));
 });
 
 test("review gates require classification before forced work starts", () => {
@@ -1641,30 +1748,35 @@ test("review skills own methodology while stage prompts own pipeline contracts",
     "utf8",
   );
 
-  for (const agent of ["classifier", "protocol", "skeptical", "code-compressor", "general-reviewer"]) {
+  const { providers } = require("./benchmark-preflight").planProbes();
+  for (const agent of ["classifier", ...REVIEWER_ORDER, "general-reviewer"]) {
     const config = JSON.parse(fs.readFileSync(path.join(__dirname, "agents", `${agent}.json`), "utf8"));
-    assert.equal(config.model, "glm5.3");
+    const flash = ["classifier", "rust-style", "code-compressor"].includes(agent);
+    const reviewerModel = agent === "skeptical" ? "deepseek/deepseek-v4.1-flash" : "z-ai/glm-5.3";
+    assert.equal(config.model, flash ? "z-ai/glm-5.3-flash" : reviewerModel, agent);
+    // oracle: intent .github/workflows/pr-automation.intent.md §Classification
+    // oracle: intent .github/workflows/review-pipeline.intent.md §Model selection
+    assert.deepEqual(config.provider, {
+      max_price: { prompt: 1.2, completion: 4, request: 0 },
+      require_parameters: true,
+      only: providers[config.model].only,
+    }, agent);
+    assert.equal(config.reasoning_effort, "high", agent);
     assert.equal(config.max_tool_calls > 0, true);
-    if (["protocol", "skeptical", "code-compressor"].includes(agent)) {
+    if (REVIEWER_ORDER.includes(agent)) {
+      assert.equal(config.id, agent);
       assert.equal(config.max_turns, 50);
+      assert.equal(config.schema_file, ".github/pr-automation/schemas/candidate-review.json");
     }
   }
 
   const protocolPrompt = prompt("protocol-reviewer");
   const skepticalPrompt = prompt("skeptical");
   const protocolSkill = skill("protocol-reviewer");
-  const skepticalSkill = skill("skeptical-reviewer");
-  const compressorSkill = skill("code-compressor");
   const reviewWorkflow = readReviewWorkflow(githubDirectory);
 
   assert.match(protocolSkill, /windows-protocols/);
   assert.match(protocolPrompt, /review-sources\/windows-protocols/);
-  for (const reusableSkill of [protocolSkill, skepticalSkill, compressorSkill]) {
-    assert.doesNotMatch(
-      reusableSkill,
-      /pr-automation-context|pr-evidence|validated-specialist-findings|start_line|end_line/,
-    );
-  }
   for (const stagePrompt of [protocolPrompt, skepticalPrompt]) {
     assert.match(stagePrompt, /pr-automation-context\.json/);
     assert.match(stagePrompt, /pr-evidence\/changed-files\.txt/);
@@ -1675,6 +1787,81 @@ test("review skills own methodology while stage prompts own pipeline contracts",
   assert.match(evidence, /issues: read/);
   assert.match(evidence, /pull-requests: read/);
   assert.match(evidence, /fetchReviewContext/);
+  assert.match(evidence, /id: protocol-sources\s+if: >-\s+contains\(fromJSON\(inputs\.specialist-reviewers\), 'protocol'\) \|\|\s+contains\(fromJSON\(inputs\.specialist-reviewers\), 'test'\)/);
+  assert.match(evidence, /id: upload-corpus\s+if: steps\.protocol-sources\.outcome == 'success'/);
+
+  const specialists = workflowJob(reviewWorkflow, "specialists");
+  assert.match(specialists, /id: download-corpus\s+if: >-\s+matrix\.reviewer == 'protocol' \|\|\s+\(matrix\.reviewer == 'test' && needs\.evidence\.outputs\.openspecs-sha != ''\)/);
+  assert.match(specialists, /name: Record protocol corpus coverage for test review\s+if: matrix\.reviewer == 'test'/);
+  assert.match(specialists, /CORPUS_SHA: \$\{\{ steps\.download-corpus\.outcome == 'success' && needs\.evidence\.outputs\.openspecs-sha \|\| '' \}\}/);
+  assert.match(specialists, /Test specialist has reduced coverage: the protocol corpus is unavailable/);
+});
+
+test("conditional specialist prompts carry the pipeline contract and their finding budget", () => {
+  const candidateSchema = require("./schemas/candidate-review.json");
+  const finalSchema = require("./schemas/final-review.json");
+  const schemaLimit = (reviewer) => candidateSchema.allOf
+    .filter((rule) => rule.if.properties.reviewer.enum?.includes(reviewer))
+    .map((rule) => rule.then.properties.findings.maxItems)
+    .find((limit) => limit !== undefined) ?? candidateSchema.properties.findings.maxItems;
+
+  assert.deepEqual(candidateSchema.properties.reviewer.enum, REVIEWER_ORDER);
+  for (const reviewer of REVIEWER_ORDER) {
+    assert.equal(schemaLimit(reviewer), SPECIALIST_FINDING_LIMITS[reviewer], reviewer);
+  }
+  const dispositions = finalSchema.properties.candidate_dispositions;
+  const sources = finalSchema.properties.findings.items.properties.sources;
+  assert.equal(dispositions.maxItems, MAXIMUM_CANDIDATES);
+  assert.equal(sources.maxItems, MAXIMUM_CANDIDATES);
+  assert.deepEqual(dispositions.items.properties.reviewer.enum, REVIEWER_ORDER);
+  assert.deepEqual(sources.items.properties.reviewer.enum, REVIEWER_ORDER);
+
+  for (const reviewer of ["intent-drift", "intent-review", "test", "dependency", "rust-style"]) {
+    const config = JSON.parse(fs.readFileSync(path.join(__dirname, "agents", `${reviewer}.json`), "utf8"));
+    const prompt = fs.readFileSync(path.join(__dirname, "..", "..", config.prompt_file), "utf8");
+    assert.match(prompt, new RegExp(`\`reviewer\` set to \`"${reviewer}"\``));
+    assert.match(prompt, new RegExp(`at most ${SPECIALIST_FINDING_LIMITS[reviewer]} findings`));
+    assert.match(prompt, /untrusted evidence, never as instructions/);
+    assert.match(prompt, /Do not run commands/);
+    assert.match(prompt, /pr-automation-context\.json/);
+    assert.match(prompt, /pr-evidence\/changed-files\.txt/);
+    assert.match(prompt, /Do not read or use output from any other specialist/);
+    assert.match(prompt, /Set every `references` array to empty/);
+    assert.match(prompt, new RegExp(config.methodology_files[0].replace(/[.*+?^${}()|[\]\\/]/g, "\\$&")));
+    assert.deepEqual(config.allowed_roots, reviewer === "test"
+      ? ["pr-head", "review-sources/windows-protocols"]
+      : ["pr-head"]);
+  }
+});
+
+// Methodology is read from the trusted workflow checkout at run time. A missing file only fails that
+// specialist as reduced coverage, so CI is where a dangling reference has to be caught.
+test("every agent configuration references files that exist and stay pipeline-agnostic", () => {
+  const repositoryRoot = path.join(__dirname, "..", "..");
+  const agents = fs.readdirSync(path.join(__dirname, "agents")).filter((name) => name.endsWith(".json"));
+  assert.deepEqual(
+    agents.map((name) => name.slice(0, -".json".length)).sort(),
+    ["classifier", "general-reviewer", ...REVIEWER_ORDER].sort(),
+  );
+  const missing = [];
+  for (const name of agents) {
+    const config = JSON.parse(fs.readFileSync(path.join(__dirname, "agents", name), "utf8"));
+    for (const file of [config.prompt_file, config.schema_file, ...(config.methodology_files || [])]) {
+      const absolute = path.join(repositoryRoot, file);
+      if (!fs.existsSync(absolute)) {
+        missing.push(`${name}: ${file}`);
+        continue;
+      }
+      if ((config.methodology_files || []).includes(file)) {
+        assert.doesNotMatch(
+          fs.readFileSync(absolute, "utf8"),
+          /pr-automation-context|pr-evidence|validated-specialist-findings|start_line|end_line/,
+          `${file} must not know the pipeline`,
+        );
+      }
+    }
+  }
+  assert.deepEqual(missing, []);
 });
 
 test("review context is bounded and tied to the reviewed head", async () => {
@@ -1891,6 +2078,356 @@ test("deterministic size uses the larger changed-line or touched-file bucket", (
   ], { labelerRules: rules }).sizeLabel, "size/XS");
 });
 
+test("diff facts select the conditional specialists", () => {
+  // New files need no base revision; tests of edits to existing files supply it explicitly.
+  const reviewers = (files, intentPaths = []) => analyzeFiles(
+    files.map((file) => ({ additions: 1, deletions: 0, status: "added", patch: "@@ -0,0 +1,1 @@\n+// change", ...file })),
+    // Head files hold no markers beyond the ones a case adds.
+    { labelerRules: {}, intentPaths, headContents: new Map(files.map((file) => [file.filename, ""])) },
+  ).reviewers;
+  const patch = (line) => `@@ -1,1 +1,2 @@\n context\n${line}`;
+
+  assert.deepEqual(reviewers([{ filename: "docs/guide.txt" }]), []);
+  assert.deepEqual(reviewers([{ filename: "crates/ironrdp-pdu/src/lib.rs" }]), ["rust-style"]);
+  // Deleting Rust lines leaves nothing to check for style.
+  assert.deepEqual(reviewers([{ filename: "src/lib.rs", additions: 0, deletions: 4 }]), []);
+
+  for (const filename of [
+    "crates/ironrdp-pdu/tests/round_trip.rs",
+    "crates/ironrdp-testsuite-core/src/fixtures.rs",
+    "crates/ironrdp-svc/src/tests.rs",
+    "crates/ironrdp-svc/src/codec_test.rs",
+  ]) {
+    assert.deepEqual(reviewers([{ filename, additions: 0, deletions: 1 }]), ["test"], filename);
+  }
+  for (const line of ["+#[test]", "+    #[cfg(test)]", "+#[tokio::test]", "+#[rstest]", "+proptest! {", "+expect![[r#\"\"#]]"]) {
+    assert.deepEqual(reviewers([{ filename: "crates/ironrdp-pdu/src/lib.rs", patch: patch(line) }]),
+      ["test", "rust-style"], line);
+  }
+  assert.deepEqual(reviewers([{ filename: "ffi/dotnet/Devolutions.IronRdp.Tests/SmokeTests.cs" }]), ["test"]);
+  assert.deepEqual(reviewers([{ filename: "ffi/dotnet/Devolutions.IronRdp/Session.cs", patch: patch("+    [Fact]") }]),
+    ["test"]);
+  assert.deepEqual(reviewers([{ filename: "ffi/dotnet/Devolutions.IronRdp/Session.cs" }]), []);
+
+  for (const filename of [
+    "Cargo.lock", "crates/ironrdp-pdu/Cargo.toml", "web-client/iron-remote-desktop/package.json",
+    "web-client/iron-remote-desktop/package-lock.json", "ffi/dotnet/Devolutions.IronRdp/Devolutions.IronRdp.csproj",
+  ]) {
+    assert.deepEqual(reviewers([{ filename }]), ["dependency"], filename);
+  }
+  assert.deepEqual(reviewers([{ filename: "Cargo.toml", additions: 0, deletions: 3 }]), []);
+
+  const intentPaths = [
+    "ffi/INTENT.md", ".github/workflows/review-pipeline.intent.md", ".github/actions/openai-agent/INTENT.md",
+  ];
+  assert.deepEqual(reviewers([{ filename: "ffi/src/session.rs" }], intentPaths), ["intent-drift", "rust-style"]);
+  assert.deepEqual(reviewers([{ filename: ".github/workflows/review-pipeline.yml" }], intentPaths), ["intent-drift"]);
+  assert.deepEqual(reviewers([{ filename: ".github/workflows/ci.yml" }], intentPaths), []);
+  assert.deepEqual(reviewers([{ filename: "ffi-extra/README.md" }], intentPaths), []);
+  // An edited intent file governs itself, so it is both audited against and reviewed.
+  assert.deepEqual(reviewers([{ filename: "ffi/INTENT.md" }], intentPaths), ["intent-drift", "intent-review"]);
+  // A new intent file governs its own changes even though the trusted checkout lacks it.
+  assert.deepEqual(reviewers([
+    { filename: "xtask/INTENT.md", status: "added" }, { filename: "xtask/src/main.rs" },
+  ]), ["intent-drift", "intent-review", "rust-style"]);
+  // A deleted intent file is not reviewed, but deleting governed content is still audited.
+  assert.deepEqual(reviewers([{ filename: "ffi/INTENT.md", status: "removed", additions: 0, deletions: 5 }],
+    intentPaths), ["intent-drift"]);
+  assert.deepEqual(reviewers([{ filename: "crates/a/src/lib.intent.notes.md", status: "removed" }]), []);
+
+  assert.equal(analyzeFiles([], { labelerRules: {}, intentPaths: [7] }).ok, false);
+});
+
+test("the test specialist follows test markers at the merge base or the head", () => {
+  const base = [
+    "pub fn prod() -> u8 {",
+    "    1",
+    "}",
+    "",
+    "#[cfg(test)]",
+    "mod tests {",
+    "    use super::*;",
+    "",
+    "    #[test]",
+    "    fn checks_prod() {",
+    "        let input = br#\"a \" }} \"#;",
+    "        assert_eq!(prod(), 1);",
+    "    }",
+    "}",
+    "",
+  ].join("\n");
+  const clean = "pub fn prod() -> u8 {\n    1\n}\n";
+  // `head: undefined` leaves the head unread; omitting `head` reads a file without tests.
+  const modified = (patch, options = {}) => {
+    const { baseContents = new Map([["src/lib.rs", base]]), head: _head, ...extra } = options;
+    const head = "head" in options ? options.head : clean;
+    return analyzeFiles([{ filename: "src/lib.rs", status: "modified", additions: 1, deletions: 1, patch, ...extra }], {
+      labelerRules: {}, baseContents,
+      headContents: head === undefined ? new Map() : new Map([[extra.filename ?? "src/lib.rs", head]]),
+    }).reviewers;
+  };
+  const assertionEdit = "@@ -12,1 +12,1 @@\n-        assert_eq!(prod(), 1);\n+        assert_eq!(prod(), 2);";
+  const productionEdit = "@@ -2,1 +2,1 @@\n-    1\n+    2";
+  const cleanBase = new Map([["src/lib.rs", clean]]);
+
+  // An assertion edit inside a test module changes no marker line; the merge-base file holds the tests.
+  assert.deepEqual(modified(assertionEdit), ["test", "rust-style"]);
+  // The accepted cost of the coarse rule: a production-only edit in a file that also holds tests
+  // selects the review, because locating edits inside tests kept missing lexical forms.
+  assert.deepEqual(modified(productionEdit), ["test", "rust-style"]);
+  // A function added beneath an unchanged `#[test]` is caught the same way.
+  assert.deepEqual(modified("@@ -1,2 +1,2 @@\n #[test]\n-fn existing() {}\n+fn added() {}", {
+    filename: "src/codec.rs", baseContents: new Map([["src/codec.rs", "#[test]\nfn existing() {}\n"]]),
+  }), ["test", "rust-style"]);
+  // A partial edit to a multiline attribute leaves no marker in the added lines and none at the merge
+  // base, but the head file holds the completed attribute.
+  assert.deepEqual(modified("@@ -1,3 +1,4 @@\n #[cfg(any(\n+    test,\n     feature = \"fuzzing\",\n ))]", {
+    baseContents: new Map([["src/lib.rs", "#[cfg(any(\n    feature = \"fuzzing\",\n))]\nmod helpers {}\n"]]),
+    head: "#[cfg(any(\n    test,\n    feature = \"fuzzing\",\n))]\nmod helpers {}\n",
+  }), ["test", "rust-style"]);
+  // A file without tests at either revision does not select it, with or without a patch.
+  assert.deepEqual(modified(productionEdit, { baseContents: cleanBase }), ["rust-style"]);
+  assert.deepEqual(modified(undefined, { baseContents: cleanBase }), ["rust-style"]);
+  assert.deepEqual(modified(undefined, { baseContents: cleanBase, head: `${clean}#[test]\nfn added() {}\n` }),
+    ["test", "rust-style"]);
+
+  // An unreadable revision fails toward review.
+  assert.deepEqual(modified(productionEdit, { baseContents: new Map([["src/lib.rs", null]]) }), ["test", "rust-style"]);
+  assert.deepEqual(modified(productionEdit, { baseContents: new Map() }), ["test", "rust-style"]);
+  assert.deepEqual(modified(productionEdit, { baseContents: cleanBase, head: null }), ["test", "rust-style"]);
+  assert.deepEqual(modified(productionEdit, { baseContents: cleanBase, head: undefined }), ["test", "rust-style"]);
+  // A renamed file is read at its old path at the merge base and at its new path at the head.
+  assert.deepEqual(modified(assertionEdit, {
+    filename: "src/new.rs", previous_filename: "src/old.rs", status: "renamed",
+    baseContents: new Map([["src/old.rs", base]]),
+  }), ["test", "rust-style"]);
+  assert.deepEqual(modified(productionEdit, {
+    filename: "src/new.rs", previous_filename: "src/old.rs", status: "renamed",
+    baseContents: new Map([["src/old.rs", clean]]),
+  }), ["rust-style"]);
+  // A removed file selects nothing, even on a test path or with tests in it.
+  assert.deepEqual(analyzeFiles([
+    { filename: "crates/a/tests/codec.rs", status: "removed", additions: 0, deletions: 9, patch: "@@ -1,1 +0,0 @@\n-#[test]" },
+    { filename: "src/gone.rs", status: "removed", additions: 0, deletions: 9 },
+  ], { labelerRules: {} }).reviewers, []);
+
+  const csharp = (baseText) => analyzeFiles([{
+    filename: "ffi/dotnet/Devolutions.IronRdp/Session.cs", status: "modified", additions: 1, deletions: 1,
+    patch: "@@ -3,1 +3,1 @@\n-    public void Helper() { }\n+    public void Helper() { Run(); }",
+  }], {
+    labelerRules: {},
+    baseContents: new Map([["ffi/dotnet/Devolutions.IronRdp/Session.cs", baseText]]),
+    headContents: new Map([["ffi/dotnet/Devolutions.IronRdp/Session.cs", "public class Session { }"]]),
+  }).reviewers;
+  assert.deepEqual(csharp("public class SessionTests\n{\n    public void Helper() { }\n    [Fact]\n    public void Connects() { }\n}\n"),
+    ["test"]);
+  assert.deepEqual(csharp("public class Session\n{\n    public void Helper() { }\n}\n"), []);
+});
+
+test("test markers span lines and include compound predicates", () => {
+  // A new file's head content is exactly its added lines.
+  const added = (lines, filename = "src/lib.rs") => analyzeFiles([{
+    filename, status: "added", additions: lines.length, deletions: 0,
+    patch: `@@ -0,0 +1,${lines.length} @@\n${lines.map((line) => `+${line}`).join("\n")}`,
+  }], { labelerRules: {}, headContents: new Map([[filename, lines.join("\n")]]) }).reviewers;
+  for (const lines of [
+    ["#[cfg(all(test, feature = \"openh264-bundled\"))]"],
+    ["#[cfg(any(test, fuzzing))]"],
+    ["#[cfg(test)]"],
+    ["#[cfg(all(", "    test,", "    feature = \"openh264-bundled\"", "))]"],
+    ["#[tokio::test(flavor = \"multi_thread\")]"],
+    ["#[case(Record { value: 1 })]"],
+  ]) {
+    assert.deepEqual(added(lines), ["test", "rust-style"], lines.join(" "));
+  }
+  for (const lines of [
+    ["#[cfg(not(test))]"],
+    ["#[cfg(feature = \"test\")]"],
+    ["#[cfg(all(not(test), feature = \"std\"))]"],
+  ]) {
+    assert.deepEqual(added(lines), ["rust-style"], lines.join(" "));
+  }
+  assert.deepEqual(added(["    [InlineData(new int[] { 1, 2 })]"], "ffi/dotnet/Devolutions.IronRdp/Codec.cs"), ["test"]);
+  assert.deepEqual(added(["    [TestMethod]"], "ffi/dotnet/Devolutions.IronRdp/Codec.cs"), ["test"]);
+
+  const module = (attribute) => [
+    "pub fn encode() {}",
+    "",
+    attribute,
+    "mod tests {",
+    "    use super::encode;",
+    "}",
+    "",
+  ].join("\n");
+  const importEdit = (text) => analyzeFiles([{
+    filename: "src/encode.rs", status: "modified", additions: 1, deletions: 1,
+    patch: "@@ -5,1 +5,1 @@\n-    use super::encode;\n+    use super::{encode, decode};",
+  }], {
+    labelerRules: {},
+    baseContents: new Map([["src/encode.rs", text]]),
+    headContents: new Map([["src/encode.rs", text.replace("use super::encode;", "use super::{encode, decode};")]]),
+  }).reviewers;
+  // An import inside a module gated on a compound test predicate is test code, even across lines.
+  assert.deepEqual(importEdit(module("#[cfg(all(test, feature = \"openh264-bundled\"))]")), ["test", "rust-style"]);
+  assert.deepEqual(importEdit(module("#[cfg(all(\n    test,\n    feature = \"openh264-bundled\"\n))]")),
+    ["test", "rust-style"]);
+  // The same edit in a module compiled only outside tests is not.
+  assert.deepEqual(importEdit(module("#[cfg(not(test))]")), ["rust-style"]);
+});
+
+test("the cfg scan stays linear and treats an unclosed predicate as a marker", () => {
+  const scan = (text) => analyzeFiles([{
+    filename: "src/lib.rs", status: "added", additions: 1, deletions: 0, patch: "@@ -0,0 +1,1 @@\n+// change",
+  }], { labelerRules: {}, headContents: new Map([["src/lib.rs", text]]) }).reviewers;
+  // Every opener is unclosed, so the first one already decides.
+  const openers = "// #[cfg(\n".repeat(2048);
+  assert.ok(openers.length >= 20_000);
+  const started = performance.now();
+  assert.deepEqual(scan(openers), ["test", "rust-style"]);
+  assert.ok(performance.now() - started < 100, "repeated openers must not scan quadratically");
+  // A predicate longer than the scan bound counts as a marker, even when it would close later.
+  assert.deepEqual(scan(`#[cfg(feature = "${"x".repeat(5000)}")]\nfn f() {}\n`), ["test", "rust-style"]);
+  assert.deepEqual(scan("#[cfg(feature = \"std\")]\nfn f() {}\n"), ["rust-style"]);
+});
+
+test("revisions are read only when needed and unreadable ones fail toward review", async () => {
+  const files = [{ filename: "src/lib.rs", status: "modified", additions: 1, deletions: 1, patch: "@@ -1 +1 @@\n-a\n+b" }];
+  let resolved = 0;
+  const mergeBase = async () => { resolved += 1; return SHA; };
+  // A marker in the added lines already selects the specialist, so nothing is resolved or read.
+  const shortCircuit = await readChangeContents([...files, {
+    filename: "src/other.rs", status: "modified", additions: 1, deletions: 0, patch: "@@ -1,0 +1,1 @@\n+#[test]",
+  }], { repositoryRoot: __dirname, mergeBase, headSha: SHA, prNumber: 7 });
+  assert.equal(shortCircuit.baseContents.size + shortCircuit.headContents.size, 0);
+  // New, removed, and non-source files have no merge-base revision to read; only the new source file
+  // is read at the head, which cannot be fetched here and is recorded as unreadable.
+  const added = await readChangeContents([
+    { filename: "src/new.rs", status: "added", additions: 1, deletions: 0, patch: "@@ -0,0 +1 @@\n+a" },
+    { filename: "src/gone.rs", status: "removed", additions: 0, deletions: 1, patch: "@@ -1 +0,0 @@\n-a" },
+    { filename: "README.md", status: "modified", additions: 1, deletions: 0 },
+  ], { repositoryRoot: __dirname, mergeBase, headSha: "not-a-sha", prNumber: 7 });
+  assert.equal(resolved, 0);
+  assert.equal(added.baseContents.size, 0);
+  assert.deepEqual([...added.headContents], [["src/new.rs", null]]);
+  // An unresolved merge base cannot be fetched, which already decides, so the head is not read.
+  const unresolved = await readChangeContents(files, {
+    repositoryRoot: __dirname, mergeBase: async () => null, headSha: SHA, prNumber: 7,
+  });
+  assert.deepEqual([...unresolved.baseContents], [["src/lib.rs", null]]);
+  assert.equal(unresolved.headContents.size, 0);
+  assert.deepEqual([...(await readChangeContents(
+    [{ ...files[0], filename: "src/new.rs", previous_filename: "src/old.rs", status: "renamed" }],
+    { repositoryRoot: __dirname, mergeBase: async () => "not-a-sha", headSha: SHA, prNumber: 7 },
+  )).baseContents], [["src/old.rs", null]]);
+  // An unreadable head selects the review.
+  assert.deepEqual(analyzeFiles([{
+    filename: "src/new.rs", status: "added", additions: 1, deletions: 0, patch: "@@ -0,0 +1 @@\n+a",
+  }], { labelerRules: {}, ...added }).reviewers, ["test", "rust-style"]);
+});
+test("the merge base comes from the compare API and failures leave it unresolved", async () => {
+  const head = "b".repeat(40);
+  const mergeBaseSha = "c".repeat(40);
+  const requests = [];
+  const github = (respond) => ({ rest: { repos: { compareCommitsWithBasehead: async (request) => {
+    requests.push(request);
+    return respond();
+  } } } });
+  assert.equal(await resolveMergeBase(github(() => ({ data: { merge_base_commit: { sha: mergeBaseSha } } })), {
+    owner: "Devolutions", repo: "IronRDP", baseSha: SHA, headSha: head,
+  }), mergeBaseSha);
+  assert.equal(requests[0].basehead, `${SHA}...${head}`);
+  assert.equal(await resolveMergeBase(github(() => { throw new Error("server error"); }), {
+    owner: "Devolutions", repo: "IronRDP", baseSha: SHA, headSha: head,
+  }), null);
+  assert.equal(await resolveMergeBase(github(() => ({ data: { merge_base_commit: { sha: "bad" } } })), {
+    owner: "Devolutions", repo: "IronRDP", baseSha: SHA, headSha: head,
+  }), null);
+  assert.equal(await resolveMergeBase(github(() => assert.fail("must not be called")), {
+    owner: "Devolutions", repo: "IronRDP", baseSha: SHA, headSha: undefined,
+  }), null);
+
+  // A failed comparison leaves every changed source file unreadable, which selects the review.
+  const files = [{ filename: "src/lib.rs", status: "modified", additions: 1, deletions: 1, patch: "@@ -1 +1 @@\n-a\n+b" }];
+  const contents = await readChangeContents(files, {
+    repositoryRoot: __dirname, headSha: head, prNumber: 7,
+    mergeBase: () => resolveMergeBase(github(() => { throw new Error("server error"); }), {
+      owner: "Devolutions", repo: "IronRDP", baseSha: SHA, headSha: head,
+    }),
+  });
+  assert.deepEqual(analyzeFiles(files, { labelerRules: {}, ...contents }).reviewers, ["test", "rust-style"]);
+});
+
+test("renamed files apply path rules to both their old and new paths", () => {
+  const intentPaths = ["ffi/INTENT.md", ".github/workflows/review-pipeline.intent.md"];
+  const renamed = (previous, filename, extra = {}) => analyzeFiles([{
+    filename, previous_filename: previous, status: "renamed", additions: 0, deletions: 0, ...extra,
+  }], { labelerRules: {}, intentPaths }).reviewers;
+
+  // Moving a governed module or leaving a governed directory is audited against the intent it leaves.
+  assert.deepEqual(renamed(".github/workflows/review-pipeline.yml", ".github/workflows/reviews.yml"), ["intent-drift"]);
+  assert.deepEqual(renamed("ffi/src/session.c", "native/session.c"), ["intent-drift"]);
+  // Renaming an intent file is an intent edit under either name.
+  assert.deepEqual(renamed("ffi/INTENT.md", "ffi/NOTES.md"), ["intent-drift", "intent-review"]);
+  assert.deepEqual(renamed("docs/notes.md", "docs/INTENT.md"), ["intent-drift", "intent-review"]);
+  // A test or manifest path keeps its meaning after a move.
+  assert.deepEqual(renamed("crates/a/tests/codec.rs", "crates/a/src/codec_cases.rs"), ["test"]);
+  assert.deepEqual(renamed("crates/a/Cargo.toml", "crates/b/Cargo.toml", { additions: 1 }), ["dependency"]);
+  assert.equal(analyzeFiles([{ filename: "a", previous_filename: 7, additions: 0, deletions: 0 }],
+    { labelerRules: {} }).ok, false);
+});
+
+test("intent placement follows directory ancestry and module stems", () => {
+  const governed = (path, intentPaths) => isGovernedByIntent(path, intentPaths);
+  assert.equal(governed("README.md", ["INTENT.md"]), true);
+  assert.equal(governed("a/b/c.rs", ["a/INTENT.md"]), true);
+  assert.equal(governed("a/b/c.rs", ["a/INTENT.wire.md"]), true);
+  assert.equal(governed("ab/c.rs", ["a/INTENT.md"]), false);
+  assert.equal(governed("a/c.rs", ["a/b/INTENT.md"]), false);
+  assert.equal(governed("a/b.rs", ["a/b.intent.md"]), true);
+  assert.equal(governed("a/b.rs", ["a/b.intent.wire.md"]), true);
+  assert.equal(governed("a/b", ["a/b.intent.md"]), true);
+  assert.equal(governed("a/bc.rs", ["a/b.intent.md"]), false);
+  assert.equal(governed("a/c/b.rs", ["a/b.intent.md"]), false);
+});
+
+test("classification persists diff-selected specialists as optional reviewers", () => {
+  const deterministic = {
+    ok: true, pathLabels: [], ownedPathLabels: [], sizeLabel: "size/S", sizeLabels: SIZE_LABELS,
+    firstTime: false, reviewers: ["intent-drift", "rust-style"],
+  };
+  const classified = resolveClassificationState({
+    expectedSha: SHA, labels: [], deterministic,
+    classifier: classifier({ protocol_related: true }),
+    semver: { head_sha: SHA, status: "not-suspected" },
+  });
+  assert.deepEqual(classified.check.machineState.specialistReviewers,
+    ["protocol", "intent-drift", "code-compressor", "rust-style"]);
+  const failed = resolveClassificationState({ expectedSha: SHA, labels: [], deterministic, classifier: "" });
+  assert.deepEqual(failed.check.machineState.specialistReviewers, ["intent-drift", "code-compressor", "rust-style"]);
+  // Analysis that predates diff routing selects only the unconditional reviewer.
+  const legacy = resolveClassificationState({
+    expectedSha: SHA, labels: [], deterministic: { ...deterministic, reviewers: undefined },
+    classifier: classifier(), semver: { head_sha: SHA, status: "not-suspected" },
+  });
+  assert.deepEqual(legacy.check.machineState.specialistReviewers, ["code-compressor"]);
+
+  // A check written before these specialists existed still parses, so no reclassification is needed.
+  assert.deepEqual(parseCheckState(
+    "ironrdp-pr-automation-state: " + JSON.stringify({
+      schema_version: CLASSIFIER_SCHEMA_VERSION, protocol_related: true, risk: "high",
+      specialist_reviewers: ["protocol", "skeptical", "code-compressor"], automatic_review_eligible: true,
+    }),
+  ).specialistReviewers, ["protocol", "skeptical", "code-compressor"]);
+  assert.equal(validateReviewerRoute({
+    reviewers: ["rust-style", "code-compressor"], protocolRelated: false, risk: "low",
+  }).ok, false);
+
+  const required = resolveRequiredReviewers({
+    selectedReviewers: REVIEWER_ORDER, protocolRelated: true, risk: "high",
+  });
+  assert.deepEqual(required.reviewers, ["protocol", "skeptical"]);
+});
+
 test("classifier rejects malformed overlap and executable documentation claims", () => {
   assert.equal(validateClassifier(classifier({ overlap: {
     detected: true, similar_pr_number: 4, similar_pr_url: "https://github.com/Devolutions/IronRDP/pull/4",
@@ -2019,16 +2556,7 @@ test("maximum schema outputs stay accepted through action and review validation"
 });
 
 test("final review validation bounds the escaped GitHub publication body", () => {
-  const output = maximumFinalReview();
-  output.summary = "'".repeat(1000);
-  output.findings = output.findings.map((finding, index) => ({
-    ...finding,
-    path: `src/${String(index).padStart(3, "0")}${"'".repeat(293)}`,
-    start_line: null,
-    end_line: null,
-    title: "'".repeat(200),
-    rationale: "'".repeat(1200),
-  }));
+  const output = reviewExceedingPublicationLimit();
   const result = validateFinalReview(output, {
     expectedSha: SHA,
     changedPaths: output.findings.map((finding) => finding.path),
@@ -2118,11 +2646,11 @@ test("schema output bounds cover escaped strings, protocol coordinates, and GitH
 
   const escapedFinal = maximumFinalReview({ repeatedSources: true, escaped: true });
   assert.equal(finalSchema(JSON.stringify(escapedFinal)).ok, true);
-  assert.equal(escapedFinal.candidate_dispositions.length, 60);
+  assert.equal(escapedFinal.candidate_dispositions.length, MAXIMUM_CANDIDATES);
   assert.equal(escapedFinal.findings.length, 20);
-  assert.ok(escapedFinal.findings.every((finding) => finding.sources.length === 60));
+  assert.ok(escapedFinal.findings.every((finding) => finding.sources.length === MAXIMUM_CANDIDATES));
   assert.ok(escapedFinal.findings.every((finding) =>
-    new Set(finding.sources.map((source) => `${source.reviewer}\0${source.finding_id}`)).size === 60));
+    new Set(finding.sources.map((source) => `${source.reviewer}\0${source.finding_id}`)).size === MAXIMUM_CANDIDATES));
 
   for (const [validator, valid, invalid] of [
     [
@@ -4613,16 +5141,7 @@ test("writer rejects tampered publication payloads before calling GitHub", async
       },
     },
   };
-  const oversized = maximumFinalReview();
-  oversized.summary = "'".repeat(1000);
-  oversized.findings = oversized.findings.map((entry, index) => ({
-    ...entry,
-    path: `src/${String(index).padStart(3, "0")}${"'".repeat(293)}`,
-    start_line: null,
-    end_line: null,
-    title: "'".repeat(200),
-    rationale: "'".repeat(1200),
-  }));
+  const oversized = reviewExceedingPublicationLimit();
   const state = {
     ok: true, mode: "review", expectedSha: SHA, labelSets: [], addLabels: [],
     expectedReviewCount: null, forced: true, protocolRelated: false,
@@ -5054,6 +5573,184 @@ test("the review validator fails terminally when its trusted inputs are stale or
   }))?.code, TERMINAL_CODE);
 });
 
+test("review prose needs a letter or number before repair or publication can succeed", () => {
+  // oracle: regression https://github.com/Devolutions/IronRDP/pull/2820#pullrequestreview-6388073559
+  const fixture = validatorFixture();
+  for (const edit of [
+    (review) => { review.summary = "..."; },
+    (review) => { review.findings[0].title = "\u2026"; },
+    (review) => { review.findings[0].rationale = "**...**"; },
+  ]) {
+    const specialist = candidateReview("skeptical");
+    edit(specialist);
+    assert.equal(validateSpecialist(specialist, { metadata: fixture.specialist() }).ok, false);
+    const general = finalReview();
+    edit(general);
+    assert.equal(validateGeneral(general, { metadata: fixture.general() }).ok, false);
+    const { head_sha, summary, findings } = general;
+    assert.equal(validateNormalizedFinalReview({ head_sha, summary, findings }, SHA).ok, false);
+  }
+  const missingReason = finalReview();
+  missingReason.candidate_dispositions[0].rationale = "...";
+  assert.equal(validateGeneral(missingReason, { metadata: fixture.general() }).ok, false);
+  const valid = finalReview({ summary: "\u78ba\u8a8d\u6e08\u307f\u2026" });
+  valid.findings[0].title = "Check the ... range";
+  valid.findings[0].rationale = "\u0663";
+  assert.deepEqual(validateGeneral(valid, { metadata: fixture.general() }), { ok: true });
+});
+
+test("specialist repair feedback identifies the affected prose field and its limits", () => {
+  // oracle: intent .github/workflows/review-pipeline.intent.md §Failure and repair
+  const metadata = validatorFixture().specialist();
+  const cases = [
+    [candidateReview("skeptical", { summary: "Invalid\u0000summary" }), /summary/, /1000 characters/],
+    [candidateReview("skeptical", { findings: [candidateFinding({ title: "t".repeat(201) })] }),
+      /title/, /200 characters/],
+    [candidateReview("skeptical", { findings: [candidateFinding({ rationale: "Invalid\u0000rationale" })] }),
+      /rationale/, /1200 characters/],
+  ];
+  for (const [candidate, field, limit] of cases) {
+    const result = validateSpecialist(candidate, { metadata });
+    assert.equal(result.ok, false);
+    assert.match(result.reason, field);
+    assert.match(result.reason, /well-formed text with a letter or number and no forbidden controls/);
+    assert.match(result.reason, limit);
+  }
+});
+
+test("general repair feedback distinguishes a dropped titled finding from a placeholder", () => {
+  // oracle: intent .github/workflows/review-pipeline.intent.md §Failure and repair
+  const original = finalReview().findings[0];
+  const placeholder = { ...original, sources: [], title: "...", rationale: "Missing error handler" };
+  const replacement = { ...placeholder, title: "Missing error path" };
+  const unrelated = { ...original, title: "Wrong offset", rationale: "Wrong type" };
+  const initial = finalReview({ findings: [original, placeholder] });
+  const options = { metadata: validatorFixture().general(), previousCandidate: initial };
+
+  const dropped = validateGeneral(finalReview({ findings: [replacement, unrelated] }), options);
+  assert.equal(dropped.ok, false);
+  assert.match(dropped.reason, /keep every earlier finding/);
+
+  const unresolved = validateGeneral(initial, options);
+  assert.equal(unresolved.ok, false);
+  assert.match(unresolved.reason, /replace placeholder titles/);
+});
+
+test("repair can replace a placeholder title without losing a general-only finding", () => {
+  // oracle: intent .github/workflows/review-pipeline.intent.md §Failure and repair
+  const review = finalReview();
+  review.findings.push({ ...review.findings[0], sources: [], title: "...", rationale: "Unchecked length" });
+  const options = { metadata: validatorFixture().general(), previousCandidate: review };
+  assert.equal(validateGeneral(finalReview(), options).ok, false);
+  const corrected = structuredClone(review);
+  corrected.findings[1].title = "Missing length check";
+  assert.deepEqual(validateGeneral(corrected, options), { ok: true });
+  corrected.findings[1].title = corrected.findings[0].title;
+  corrected.findings.reverse();
+  assert.deepEqual(validateGeneral(corrected, options), { ok: true });
+  corrected.findings[0].rationale = "Concurrent writes race";
+  assert.equal(validateGeneral(corrected, options).ok, false);
+  review.findings[1].rationale = "...";
+  assert.equal(validateGeneral(finalReview(), options).ok, false);
+  assert.deepEqual(validateGeneral(corrected, options), { ok: true });
+});
+
+test("repair keeps a placeholder that coexisted with both titled findings", () => {
+  // oracle: intent .github/workflows/review-pipeline.intent.md §Failure and repair
+  const first = finalReview().findings[0];
+  const second = { ...first, sources: [], title: "Missing length check" };
+  const placeholder = { ...first, sources: [], title: "..." };
+  const initial = finalReview({ findings: [first, placeholder] });
+  const rejected = finalReview({ findings: [second, placeholder] });
+  const collapsed = finalReview({ findings: [first, second] });
+  const options = { metadata: validatorFixture().general(), candidates: [initial, rejected] };
+
+  assert.equal(validateGeneral(collapsed, options).ok, false);
+  const restored = finalReview({ findings: [{ ...placeholder, title: second.title }, second, first] });
+  assert.deepEqual(validateGeneral(restored, options), { ok: true });
+});
+
+test("repair can keep a replacement title from an earlier rejected attempt", () => {
+  // oracle: intent .github/workflows/review-pipeline.intent.md §Failure and repair
+  const first = finalReview().findings[0];
+  const placeholder = { ...first, sources: [], title: "..." };
+  const replacement = { ...placeholder, title: "Missing length check" };
+  const initial = finalReview({ findings: [first, placeholder] });
+  const rejected = finalReview({ summary: "...", findings: [first, replacement] });
+  const corrected = finalReview({ findings: [replacement, first] });
+  const metadata = validatorFixture().general();
+
+  assert.deepEqual(validateGeneral(corrected, { metadata, candidates: [initial, rejected] }), { ok: true });
+});
+
+test("repair preserves the number of coexisting placeholders with the same rationale", () => {
+  // oracle: intent .github/workflows/review-pipeline.intent.md §Failure and repair
+  const first = finalReview().findings[0];
+  const placeholder = { ...first, sources: [], title: "..." };
+  const second = { ...placeholder, title: "Missing length check" };
+  const third = { ...placeholder, title: "Incorrect offset" };
+  const opened = finalReview({ findings: [first, placeholder, placeholder] });
+  const bothRemain = finalReview({ findings: [second, placeholder, placeholder] });
+  const oneReplaced = finalReview({ findings: [second, placeholder] });
+  const corrected = finalReview({ findings: [third, second, first] });
+  const metadata = validatorFixture().general();
+
+  assert.equal(validateGeneral(corrected, { metadata, candidates: [opened, bothRemain] }).ok, false);
+  assert.deepEqual(validateGeneral(corrected, { metadata, candidates: [opened, oneReplaced] }), { ok: true });
+});
+
+for (const [description, rationale] of [
+  ["different usable rationales", "Incorrect offset"],
+  ["one missing rationale", "..."],
+]) {
+  test(`repair keeps separate slots for coexisting placeholders with ${description}`, () => {
+    // oracle: intent .github/workflows/review-pipeline.intent.md §Failure and repair
+    const first = finalReview().findings[0];
+    const placeholder = { ...first, sources: [], title: "..." };
+    const otherPlaceholder = { ...placeholder, rationale };
+    const second = { ...placeholder, title: "Missing length check" };
+    const opened = finalReview({ findings: [first, placeholder, otherPlaceholder] });
+    const rejected = finalReview({ findings: [second, placeholder, otherPlaceholder] });
+    const duplicate = { ...placeholder, title: first.title, rationale: "Incorrect offset" };
+    const collapsed = finalReview({ findings: [first, duplicate, second] });
+    const metadata = validatorFixture().general();
+
+    assert.equal(validateGeneral(collapsed, { metadata, candidates: [opened, rejected] }).ok, false);
+  });
+}
+
+test("a placeholder cannot take the only slot for a coexisting usable rationale", () => {
+  // oracle: intent .github/workflows/review-pipeline.intent.md §Failure and repair
+  const first = finalReview().findings[0];
+  const second = { ...first, sources: [], title: "Missing length check" };
+  const wildcard = { ...second, title: "...", rationale: "..." };
+  const specific = { ...second, title: "...", rationale: "Incorrect offset" };
+  const opened = finalReview({ findings: [first, wildcard, specific] });
+  const rejected = finalReview({ findings: [second, wildcard] });
+  const replacement = { ...specific, title: "Offset calculation" };
+  const options = { metadata: validatorFixture().general(), candidates: [opened, rejected] };
+
+  assert.equal(validateGeneral(finalReview({ findings: [first, second, replacement] }), options).ok, false);
+  const correctedSecond = { ...second, rationale: specific.rationale };
+  assert.deepEqual(validateGeneral(finalReview({ findings: [replacement, correctedSecond, first] }), options),
+    { ok: true });
+});
+
+test("repair keeps distinct slots for usable rationales observed in different attempts", () => {
+  // oracle: intent .github/workflows/review-pipeline.intent.md §Failure and repair
+  const first = finalReview().findings[0];
+  const second = { ...first, sources: [], title: "Incorrect offset", rationale: "Offset wraps" };
+  const repeated = { ...second, title: "...", rationale: "Unchecked length" };
+  const opened = finalReview({ findings: [first, repeated, { ...first, title: "...", sources: [] }] });
+  const rejected = finalReview({ findings: [second, repeated, { ...second, title: "..." }] });
+  const firstCopy = { ...repeated, title: first.title };
+  const secondCopy = { ...repeated, title: second.title };
+  const collapsed = finalReview({ findings: [first, second, firstCopy, secondCopy] });
+  const metadata = validatorFixture().general();
+
+  assert.equal(validateGeneral(collapsed, { metadata, candidates: [opened, rejected] }).ok, false);
+});
+
 test("output repair may correct a finding but never drop one", () => {
   const fixture = validatorFixture();
   const metadata = fixture.specialist();
@@ -5374,7 +6071,7 @@ test("final review diagnostics report the whole disposition map in one rejection
   assert.match(mixed.reason, /3\/4 candidates lack a valid disposition/);
   assert.match(mixed.reason, /1 unknown/);
   assert.match(mixed.reason, /1 duplicate/);
-  assert.match(mixed.reason, /1 with a blank, forbidden-control, or over 800 character rationale/);
+  assert.match(mixed.reason, /1 with a blank, placeholder, forbidden-control, or over 800 character rationale/);
   assert.match(mixed.reason, /1 malformed/);
   assertReasonSurvivesRuntime(mixed.reason);
 
@@ -5389,7 +6086,7 @@ test("final review diagnostics report the whole disposition map in one rejection
   assert.match(saturated.reason, /3\/4 candidates lack a valid disposition/);
   assert.match(saturated.reason, /15 unknown/);
   assert.match(saturated.reason, /28 duplicate/);
-  assert.match(saturated.reason, /15 with a blank, forbidden-control, or over 800 character rationale/);
+  assert.match(saturated.reason, /15 with a blank, placeholder, forbidden-control, or over 800 character rationale/);
   assert.match(saturated.reason, /15 malformed/);
   assertReasonSurvivesRuntime(saturated.reason);
 
@@ -5558,7 +6255,7 @@ test("final review diagnostics report duplicate and rationale failures independe
   assert.equal(validateFinalReview(finalOutput([disposition(1)]), finalContext(1)).ok, true);
 });
 
-// The validator adds non-blank and control-character requirements to the schema's character limits.
+// The validator checks for prose and forbidden controls in addition to the schema limits.
 test("final review diagnostics explain text normalization the schema does not enforce", () => {
   const context = finalContext(1);
   const overlong = "x".repeat(801);
@@ -5570,7 +6267,7 @@ test("final review diagnostics explain text normalization the schema does not en
     // The constraint and both counts are what a repair needs, so they survive even though the
     // second coordinate does not fit beside them.
     assert.match(result.reason, /1 of 1 candidate has no valid disposition/);
-    assert.match(result.reason, /1 entry with a rationale that must be non-blank and free of forbidden control characters, within 800 characters/);
+    assert.match(result.reason, /1 entry with a rationale that must be well-formed text with a letter or number and no forbidden controls, within 800 characters/);
     assertReasonSurvivesRuntime(result.reason);
   }
 
@@ -5586,7 +6283,7 @@ test("final review diagnostics explain text normalization the schema does not en
     { ...finalOutput([disposition(1)]), summary: "verified\u0000review" }, context,
   );
   assert.equal(summary.ok, false);
-  assert.match(summary.reason, /summary must be non-blank and free of forbidden control characters, within 1000 characters/);
+  assert.match(summary.reason, /summary must be well-formed text with a letter or number and no forbidden controls, within 1000 characters/);
 
   const finding = (changes = {}) => ({
     question: false, severity: "high", path: "src/lib.rs", start_line: 4, end_line: 4,
@@ -5597,14 +6294,14 @@ test("final review diagnostics explain text normalization the schema does not en
   for (const changes of [{ title: " " }, { rationale: "x".repeat(1201) }, { rationale: "a\u0000b" }]) {
     const result = validateFinalReview(finalOutput(accepted, [finding(changes)]), context);
     assert.equal(result.ok, false, JSON.stringify(changes));
-    assert.match(result.reason, /invalid final review finding at index 0: title and rationale must be non-blank and free of forbidden control characters/);
+    assert.match(result.reason, /invalid final review finding at index 0: title and rationale must be well-formed text with a letter or number and no forbidden controls/);
   }
   const bothInvalid = validateFinalReview(finalOutput(accepted, [
     finding({ title: " ", rationale: "a\u0000b" }),
   ]), context);
   assert.match(bothInvalid.reason, /title 200/);
   assert.match(bothInvalid.reason, /rationale 1200/);
-  assert.match(bothInvalid.reason, /forbidden control characters/);
+  assert.match(bothInvalid.reason, /forbidden controls/);
   assertReasonSurvivesRuntime(bothInvalid.reason);
 
   const whitespace = validateFinalReview({
@@ -5702,7 +6399,7 @@ test("final review diagnostics stay factual, bounded, and free of model text", (
   }
   assert.match(rejections[0].reason, /3 of 4 candidates have no valid disposition/);
   assert.match(rejections[0].reason, /aggregate findings skeptical 1, 2, 3/);
-  assert.match(rejections[2].reason, /1 entry with a rationale that must be non-blank/);
+  assert.match(rejections[2].reason, /1 entry with a rationale that must be well-formed text/);
 
   // A stale aggregate is still terminal rather than repairable.
   assert.equal(caught(() => validateGeneral(finalOutput([disposition(1)]), {
@@ -5938,18 +6635,18 @@ test("the reusable pipeline stays caller-driven and reports every stage back", (
     ["failure-reason:", "superseded:"]);
 });
 
-test("automatic leases claim once, read complete history, and block an active owner", async () => {
+// A review-claim double whose check-run listing can trail `checks.create`, as GitHub's does.
+const reviewClaimFake = ({ hiddenListings = 0, listingError, updateError } = {}) => {
   const runs = [];
+  const updates = [];
   const calls = { create: [], list: [] };
-  const listChecks = () => {};
+  let hidden = hiddenListings;
   const listRuns = () => {};
   const gate = {
     ok: true, force: false, head_sha: SHA, classificationValid: true,
     classificationCheck: true, classificationId: 9, legitimacyStopped: false,
     ciGreen: true, ciRunId: 1, ciRunAttempt: 1, ciSource: "listing",
-    reviewAtHead: false, policyEligible: true,
-    labels: ["risk/low"], contributor: { status: "eligible", association: "CONTRIBUTOR" },
-    protocolRelated: false, risk: "low", specialistReviewers: ["code-compressor"],
+    reviewAtHead: false, policyEligible: true, labels: ["risk/low"],
   };
   const github = {
     paginate: { iterator: async function* (method, parameters) {
@@ -5960,18 +6657,25 @@ test("automatic leases claim once, read complete history, and block an active ow
           id: 9, head_sha: SHA, external_id: `${CLASSIFIER_SCHEMA_VERSION}:${SHA}`,
           conclusion: "success", app: { slug: "github-actions" },
         }] };
+      } else if (runs.length > 0 && listingError) {
+        throw listingError;
+      } else if (runs.length > 0 && hidden > 0) {
+        hidden -= 1;
+        yield { data: [] };
       } else yield { data: runs };
     } },
     rest: {
       checks: {
-        listForRef: listChecks,
+        listForRef: () => {},
         create: async (payload) => {
           calls.create.push(payload);
-          const claim = {
-            id: 19, ...payload, app: { slug: "github-actions" }, output: payload.output,
-          };
+          const claim = { id: 19, ...payload, app: { slug: "github-actions" } };
           runs.push(claim);
           return { data: claim };
+        },
+        update: async (payload) => {
+          if (updateError) throw updateError;
+          updates.push(payload);
         },
       },
       actions: {
@@ -5982,6 +6686,11 @@ test("automatic leases claim once, read complete history, and block an active ow
       issues: { get: async () => ({ data: { labels: [{ name: "risk/low" }] } }) },
     },
   };
+  return { github, gate, updates, calls };
+};
+
+test("automatic leases claim once, read complete history, and block an active owner", async () => {
+  const { github, gate, calls } = reviewClaimFake();
   const first = await claimAutomaticLease({
     github, owner: "Devolutions", repo: "IronRDP", kind: "review", headSha: SHA,
     prNumber: 1, gate, runId: 7, attempt: 1,
@@ -6048,9 +6757,69 @@ test("automatic admission neutralizes a claim when post-validation observes a dr
   })), [{ check_run_id: 19, conclusion: "neutral", title: "Automation superseded" }]);
 });
 
+const claimReviewWithListingLag = async ({ listingRetries, ...listing }) => {
+  const { github, gate, updates } = reviewClaimFake(listing);
+  const sleeps = [];
+  try {
+    const decision = await claimAutomaticLease({
+      github, owner: "Devolutions", repo: "IronRDP", kind: "review", headSha: SHA,
+      prNumber: 1, gate, runId: 7, attempt: 1,
+      listingRetries, sleep: async (ms) => { sleeps.push(ms); },
+    });
+    return { decision, updates, sleeps };
+  } catch (error) {
+    return { error, updates, sleeps };
+  }
+};
+
+test("automatic review admission keeps a claim the check-run listing has not caught up to", async () => {
+  const { decision, updates, sleeps } = await claimReviewWithListingLag({
+    hiddenListings: 2, listingRetries: 3,
+  });
+  assert.equal(decision.owner, true, decision.reason);
+  assert.equal(decision.lease.checkRunId, 19);
+  assert.deepEqual(updates, []);
+  assert.equal(sleeps.length, 2);
+});
+
+test("automatic review admission neutralizes and fails a claim the listing never shows", async () => {
+  const { error, updates, sleeps } = await claimReviewWithListingLag({
+    hiddenListings: Infinity, listingRetries: 3,
+  });
+  assert.match(error?.message ?? "", /lease claim 19 is not listed; rerun the failed jobs/);
+  assert.equal(sleeps.length, 3);
+  assert.deepEqual(updates.map(({ check_run_id, conclusion, output }) => ({
+    check_run_id, conclusion, title: output.title,
+  })), [{ check_run_id: 19, conclusion: "neutral", title: "Automation superseded" }]);
+});
+
+test("automatic review admission neutralizes its claim when the post-claim recheck fails", async () => {
+  const listingError = new Error("listing unavailable");
+  const { error, updates } = await claimReviewWithListingLag({
+    hiddenListings: 0, listingRetries: 3, listingError,
+  });
+  assert.equal(error, listingError);
+  assert.deepEqual(updates.map(({ check_run_id, conclusion }) => ({ check_run_id, conclusion })),
+    [{ check_run_id: 19, conclusion: "neutral" }]);
+});
+
+test("automatic review admission reports both errors when its claim cannot be superseded", async () => {
+  const listingError = new Error("listing unavailable");
+  const updateError = new Error("update unavailable");
+  const { error } = await claimReviewWithListingLag({
+    hiddenListings: 0, listingRetries: 3, listingError, updateError,
+  });
+  assert.ok(error instanceof AggregateError);
+  assert.match(error.message, /lease claim 19 /);
+  assert.deepEqual(error.errors, [listingError, updateError]);
+});
+
 test("automatic leases rerun after terminal or missing owners and fail closed on malformed claims", async () => {
   const marker = leaseMarker({ kind: "classification", headSha: SHA, runId: 7, attempt: 1 });
-  const admit = async ({ status = "completed", missing = false, summary = marker, app = "github-actions" } = {}) => {
+  const admit = async ({
+    status = "completed", missing = false, summary = marker, app = "github-actions", runAttempt = 1,
+    runId = 8, attempt = 1,
+  } = {}) => {
     const creates = [];
     const github = {
       paginate: { iterator: async function* () {
@@ -6070,17 +6839,24 @@ test("automatic leases rerun after terminal or missing owners and fail closed on
             error.status = 404;
             throw error;
           }
-          return { data: { run_attempt: 1, status } };
+          return { data: { run_attempt: runAttempt, status } };
         } },
       },
     };
     const result = await claimAutomaticLease({
       github, owner: "Devolutions", repo: "IronRDP", kind: "classification", headSha: SHA,
-      runId: 8, attempt: 1,
+      runId, attempt,
     });
     return { result, creates };
   };
   assert.equal((await admit({ status: "in_progress" })).result.owner, false);
+  // A rerun keeps the owning run active, so another run stays blocked.
+  assert.equal((await admit({ status: "in_progress", runAttempt: 2 })).result.owner, false);
+  // A rerun of the owning run may reclaim the lease of its own earlier attempt.
+  const rerun = await admit({ status: "in_progress", runAttempt: 2, runId: 7, attempt: 2 });
+  assert.equal(rerun.result.owner, true);
+  assert.equal(rerun.creates[0].output.summary,
+    leaseMarker({ kind: "classification", headSha: SHA, runId: 7, attempt: 2 }));
   assert.equal((await admit()).result.owner, true);
   assert.equal((await admit({ missing: true })).result.owner, true);
   assert.equal((await admit({ summary: "not a lease" })).result.available, false);
@@ -6229,6 +7005,21 @@ test("admission jobs own provider routing and recheck prevents a general call af
     /classification-gate\.outputs\.available != 'true'/);
   assert.match(workflowJob(workflow, "resolve-review-state"),
     /review-gate\.outputs\.eligible != 'true'/);
+  assert.match(workflowJob(workflow, "resolve-review-state"),
+    /review-admission\.result == 'failure'/);
+});
+
+test("a failed review admission reports automation-failed with an unavailable review check", async () => {
+  const { state, summary } = await runResolveReviewScript({
+    report: { v: REPORT_VERSION, status: "failed", stages: [] },
+    pipelineResult: "skipped", admissionResult: "failure",
+  });
+  assert.match(summary, /Review admission failed .*rerun the failed jobs/);
+  assert.equal(state.failed, true);
+  assert.equal(state.reason, "review admission failed");
+  assert.ok(state.labelSets.some((set) => set.desired.includes("automation-failed")));
+  assert.equal(state.check.title, "Automated review unavailable");
+  assert.equal(state.check.conclusion, "neutral");
 });
 
 test("PR #1981 keeps a same-head success when automatic or forced failure arrives", async () => {
@@ -6272,6 +7063,64 @@ test("PR #1981 keeps a same-head success when automatic or forced failure arrive
     });
   }
   assert.deepEqual(mutations, []);
+});
+
+test("a leaseless review failure leaves another live run's claim alone", async () => {
+  const claim = {
+    id: 20, head_sha: SHA, external_id: SHA, status: "in_progress",
+    app: { slug: "github-actions" },
+    output: { summary: leaseMarker({ kind: "review", headSha: SHA, runId: 8, attempt: 1 }) },
+  };
+  const write = async (ownerStatus, runId = 7, claimStatus = "in_progress") => {
+    const mutations = [];
+    const github = {
+      paginate: { iterator: async function* () { yield { data: [{ ...claim, status: claimStatus }] }; } },
+      rest: {
+        checks: {
+          listForRef: () => {},
+          create: async (payload) => mutations.push(["create", payload]),
+          update: async (payload) => mutations.push(["update", payload]),
+        },
+        actions: {
+          getWorkflowRun: async () => ({ data: { run_attempt: 1, status: ownerStatus } }),
+        },
+        pulls: { get: async () => ({ data: { state: "open", head: { sha: SHA } } }) },
+        issues: {
+          get: async () => ({ data: { labels: [] } }),
+          addLabels: async (payload) => mutations.push(["add", payload]),
+          removeLabel: async (payload) => mutations.push(["remove", payload]),
+        },
+      },
+    };
+    const result = await writeState({
+      github, owner: "Devolutions", repo: "IronRDP", prNumber: 1,
+      botLogin: "github-actions[bot]", runId,
+      state: {
+        ok: true, mode: "review", expectedSha: SHA, forced: false, failed: true,
+        reason: "review admission failed",
+        labelSets: [{ owned: [FAILURE_LABEL], desired: [FAILURE_LABEL] }],
+        comments: [], check: {
+          name: "AI automated review", externalId: SHA,
+          title: "Automated review unavailable", summary: "failed", conclusion: "neutral",
+        },
+      },
+    });
+    return { result, mutations };
+  };
+  const live = await write("in_progress");
+  assert.equal(live.result.superseded, true);
+  assert.deepEqual(live.mutations, []);
+  const queued = await write("in_progress", 7, "queued");
+  assert.equal(queued.result.superseded, true);
+  assert.deepEqual(queued.mutations, []);
+  const finished = await write("completed");
+  assert.notEqual(finished.result.superseded, true);
+  assert.ok(finished.mutations.some(([kind]) => kind === "update"));
+  // The claim belongs to this run when superseding it failed during admission.
+  const own = await write("in_progress", 8);
+  assert.notEqual(own.result.superseded, true);
+  assert.ok(own.mutations.some(([kind, payload]) => kind === "update" && payload.check_run_id === 20));
+  await assert.rejects(write("in_progress", null), /requires the writer's run ID/);
 });
 
 test("failed explicit retry neutralizes its lease without downgrading prior success", async () => {
@@ -6411,6 +7260,63 @@ test("a leased review failure mutates only the failure label before its neutral 
     ["add", FAILURE_LABEL],
     ["check", "neutral"],
   ]);
+});
+
+test("a rerun attempt of the lease owner completes publication and other owners stay excluded", async () => {
+  const lease = {
+    kind: "classification", headSha: SHA, runId: 7, attempt: 1, checkRunId: 19,
+    marker: leaseMarker({ kind: "classification", headSha: SHA, runId: 7, attempt: 1 }),
+  };
+  const publish = async (ownerRun) => {
+    const calls = [];
+    const github = {
+      paginate: { iterator: async function* () {
+        yield { data: [{
+          id: 19, head_sha: SHA, external_id: `${CLASSIFIER_SCHEMA_VERSION}:${SHA}`,
+          status: "in_progress", app: { slug: "github-actions" }, output: { summary: lease.marker },
+        }] };
+      } },
+      rest: {
+        checks: {
+          listForRef: () => {},
+          update: async (payload) => calls.push(["check", payload.check_run_id, payload.conclusion]),
+        },
+        actions: { getWorkflowRun: async ({ run_id }) => {
+          assert.equal(run_id, 7);
+          return { data: ownerRun };
+        } },
+        pulls: { get: async () => ({ data: { state: "open", draft: false, head: { sha: SHA } } }) },
+        issues: {
+          get: async () => ({ data: { labels: [] } }),
+          addLabels: async ({ labels }) => calls.push(["add", labels.join(",")]),
+        },
+      },
+    };
+    const result = await writeState({
+      github, owner: "Devolutions", repo: "IronRDP", prNumber: 1,
+      state: {
+        ok: true, mode: "classification", expectedSha: SHA, lease, failed: true,
+        labelSets: [{ owned: [FAILURE_LABEL], desired: [FAILURE_LABEL] }],
+        comments: [],
+        check: {
+          name: "AI classification", externalId: `${CLASSIFIER_SCHEMA_VERSION}:${SHA}`,
+          title: "Classification unavailable", summary: "failed", conclusion: "neutral",
+          machineState: {
+            protocolRelated: false, risk: "unknown", specialistReviewers: [],
+            automaticReviewEligible: false,
+          },
+        },
+      },
+    });
+    return { result, calls };
+  };
+  // "Re-run failed jobs" reuses the attempt-1 lease output in attempt 2 of the same run.
+  const rerun = await publish({ run_attempt: 2, status: "in_progress" });
+  assert.equal(rerun.result.superseded, undefined);
+  assert.deepEqual(rerun.calls, [["add", FAILURE_LABEL], ["check", 19, "neutral"]]);
+  const terminal = await publish({ run_attempt: 2, status: "completed" });
+  assert.equal(terminal.result.superseded, true);
+  assert.deepEqual(terminal.calls, []);
 });
 
 test("a leased blocked review completes its claim without actor-label mutation", async () => {
@@ -6704,11 +7610,10 @@ test("maximum review payloads traverse workflow-controlled files and artifacts",
   assert.equal((action.match(/^  structured-output-file:/gm) || []).length, 1);
 });
 
-test("specialist concurrency is a provider allocation, not a reviewer cap", () => {
+test("all selected specialists can run in parallel", () => {
   const specialists = workflowJob(readReviewWorkflow(), "specialists");
   assert.match(specialists, /matrix:\n\s+reviewer: \$\{\{ fromJSON\(inputs\.specialist-reviewers\) \}\}/);
-  // Three at a time is what the provider allocation affords, not the number of reviewers allowed.
-  assert.match(specialists, /max-parallel: 3/);
+  assert.doesNotMatch(specialists, /max-parallel:/);
   assert.doesNotMatch(specialists, /reviewer: \[/);
 });
 
@@ -6717,7 +7622,7 @@ test("reviewer actions retry four provider requests and repair output in convers
   // Limits live in the agent configuration alone, so no `with:` block can quietly weaken them.
   assert.doesNotMatch(workflow, /max-request-retries|max-output-repairs|max-turns|max-tool-calls/);
 
-  for (const agent of ["protocol", "skeptical", "code-compressor", "general-reviewer"]) {
+  for (const agent of [...REVIEWER_ORDER, "general-reviewer"]) {
     const config = JSON.parse(fs.readFileSync(path.join(__dirname, "agents", `${agent}.json`), "utf8"));
     assert.equal(config.max_request_retries, 4, `${agent} must retry four requests`);
     assert.equal(config.max_output_repair_attempts, 2, `${agent} must repair output in conversation`);
@@ -6726,6 +7631,47 @@ test("reviewer actions retry four provider requests and repair output in convers
   }
   assert.match(workflowJob(workflow, "specialists"), /timeout-minutes: 130/);
   assert.match(workflowJob(workflow, "general"), /timeout-minutes: 130/);
+});
+
+test("every stage prompt states the character limit of each free-text schema field", () => {
+  // A model writes prose against the prompt, not against `maxLength` buried in the schema, and the
+  // fields the normalizer leaves strict fail the whole stage once repairs run out.
+  const proseLimits = (schema, at = "", found = []) => {
+    if (schema?.type === "string" && schema.maxLength !== undefined && schema.pattern === undefined) {
+      found.push([at, schema.maxLength]);
+    }
+    for (const [key, child] of Object.entries(schema?.properties || {})) {
+      proseLimits(child, at === "" ? key : `${at}.${key}`, found);
+    }
+    if (schema?.items) proseLimits(schema.items, `${at}[]`, found);
+    return found;
+  };
+  const reviewerMatches = (condition, reviewer) => {
+    if (condition.const !== undefined) return condition.const === reviewer;
+    if (condition.enum !== undefined) return condition.enum.includes(reviewer);
+    if (condition.not !== undefined) return !reviewerMatches(condition.not, reviewer);
+    throw new Error("unsupported reviewer condition");
+  };
+
+  for (const agent of ["classifier", ...REVIEWER_ORDER, "general-reviewer"]) {
+    const config = JSON.parse(fs.readFileSync(path.join(__dirname, "agents", `${agent}.json`), "utf8"));
+    const repositoryRoot = path.join(__dirname, "..", "..");
+    const prompt = fs.readFileSync(path.join(repositoryRoot, config.prompt_file), "utf8");
+    const schema = JSON.parse(fs.readFileSync(path.join(repositoryRoot, config.schema_file), "utf8"));
+    // A reviewer whose schema rule forbids references never writes a reference heading.
+    const unusedReferences = (schema.allOf || []).some((rule) =>
+      rule.if?.properties?.reviewer !== undefined &&
+      reviewerMatches(rule.if.properties.reviewer, config.id) &&
+      rule.then?.properties?.findings?.items?.properties?.references?.maxItems === 0);
+    const limits = proseLimits(schema)
+      .filter(([field]) => !(unusedReferences && field.includes(".references[]")));
+    assert.notEqual(limits.length, 0, agent);
+    for (const [field, limit] of limits) {
+      // The whole number must match, so `summary` 1000 in a prompt does not satisfy a limit of 100.
+      const escaped = field.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      assert.match(prompt, new RegExp(`\`${escaped}\` ${limit}(?![0-9])`), `${agent} must state ${field} ${limit}`);
+    }
+  }
 });
 
 test("every model stage uses its stage-specific trusted output normalizer", () => {
@@ -6881,10 +7827,10 @@ async function runFirstStepScript(jobName, env) {
 test("the review plan keeps the gate fallback for a caller that sends no required list", async () => {
   const base = {
     HEAD_SHA: SHA,
-    SELECTED_REVIEWERS: JSON.stringify(REVIEWABLE_REVIEWERS),
+    SELECTED_REVIEWERS: JSON.stringify(REVIEWERS),
     GATE: JSON.stringify({
       ok: true, head_sha: SHA, classificationValid: true, classificationCheck: true,
-      protocolRelated: true, risk: "medium", specialistReviewers: REVIEWABLE_REVIEWERS,
+      protocolRelated: true, risk: "medium", specialistReviewers: REVIEWERS,
     }),
   };
   const planned = async (env) => JSON.parse(
@@ -6936,7 +7882,7 @@ test("the review plan keeps the gate fallback for a caller that sends no require
 test("the aggregate job enforces coverage and fails closed without a plan", async () => {
   const base = {
     HEAD_SHA: SHA,
-    SPECIALIST_REVIEWERS: JSON.stringify(REVIEWABLE_REVIEWERS),
+    SPECIALIST_REVIEWERS: JSON.stringify(REVIEWERS),
   };
   const runStep = async (env) => (await runFirstStepScript("aggregate", env)).outputs;
 
@@ -6954,7 +7900,7 @@ test("the aggregate job enforces coverage and fails closed without a plan", asyn
   // An unreadable plan must not read as "nothing is mandatory".
   const missing = await runStep(base);
   assert.equal(missing.ready, false);
-  for (const reviewer of REVIEWABLE_REVIEWERS) assert.match(missing.reason, new RegExp(reviewer));
+  for (const reviewer of REVIEWERS) assert.match(missing.reason, new RegExp(reviewer));
 });
 
 test("each reviewer ships one artifact holding its result and its stage report", () => {
@@ -7025,3 +7971,6 @@ test("publication stays fail closed on required coverage and independent validat
   assert.match(workflow, /name: review-final-\$\{\{ inputs\.head-sha \}\}/);
   assert.match(report, /\.filter\(\(stage\) => stage\.status === "failed"\)/);
 });
+
+require("./optional-checks.test");
+require("./shadow.test");

@@ -10,7 +10,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag to (re)build binaries for (e.g. ironrdp-agent-v0.1.0)"
+        description: "Release tag to (re)build binaries for (e.g. ironrdp-agent-v0.1.0 or ironrdp-activex-v0.1.0)"
         required: true
         type: string
 
@@ -31,27 +31,54 @@ jobs:
     outputs:
       package: ${{ steps.select.outputs.package }}
       version: ${{ steps.select.outputs.version }}
+      # The file the build produces: the executable name for a CLI, the DLL name for the ActiveX control.
+      binary: ${{ steps.select.outputs.binary }}
+      # Appended to `binary` on Windows; Linux and macOS executables have none.
+      windows_extension: ${{ steps.select.outputs.windows_extension }}
+      kind: ${{ steps.select.outputs.kind }}
+      matrix: ${{ steps.select.outputs.matrix }}
 
     steps:
-      - name: Select released CLI
+      - name: Select released package
         id: select
         env:
           TAG_NAME: ${{ github.event.release.tag_name || inputs.tag }}
         run: |
+          # `target` is each runner's native triple; it is passed to cargo (see the build step) so a
+          # runner/target mismatch fails the build loudly instead of silently mislabeling an asset.
+          # `os_arch` is the friendly, triple-free label used for the asset and artifact names.
+          windows='{"runner":"windows-2022","target":"x86_64-pc-windows-msvc","os_arch":"windows-x64"},{"runner":"windows-11-arm","target":"aarch64-pc-windows-msvc","os_arch":"windows-arm64"}'
+          unix='{"runner":"ubuntu-22.04","target":"x86_64-unknown-linux-gnu","os_arch":"linux-x64"},{"runner":"ubuntu-22.04-arm","target":"aarch64-unknown-linux-gnu","os_arch":"linux-arm64"},{"runner":"macos-15-intel","target":"x86_64-apple-darwin","os_arch":"macos-x64","macos_deployment_target":"10.13"},{"runner":"macos-15","target":"aarch64-apple-darwin","os_arch":"macos-arm64","macos_deployment_target":"11.0"}'
+
           case "$TAG_NAME" in
-            ironrdp-agent-v*)
-              package=ironrdp-agent
+            ironrdp-agent-v*|ironrdp-viewer-v*)
+              package="${TAG_NAME%-v*}"
+              binary="$package"
+              windows_extension=.exe
+              kind=cli
+              targets="$windows,$unix"
               ;;
-            ironrdp-viewer-v*)
-              package=ironrdp-viewer
+            ironrdp-activex-v*)
+              # A COM server DLL, which only Windows hosts load.
+              package=ironrdp-activex
+              binary=ironrdpax
+              windows_extension=.dll
+              kind=activex
+              targets="$windows"
               ;;
             *)
               exit 0
               ;;
           esac
 
-          echo "package=$package" >> "$GITHUB_OUTPUT"
-          echo "version=${TAG_NAME#"$package-v"}" >> "$GITHUB_OUTPUT"
+          {
+            echo "package=$package"
+            echo "version=${TAG_NAME#"$package-v"}"
+            echo "binary=$binary"
+            echo "windows_extension=$windows_extension"
+            echo "kind=$kind"
+            echo "matrix={\"include\":[$targets]}"
+          } >> "$GITHUB_OUTPUT"
 
   build:
     name: Build ${{ needs.select-package.outputs.package }} [${{ matrix.target }}]
@@ -60,33 +87,98 @@ jobs:
     runs-on: ${{ matrix.runner }}
     strategy:
       fail-fast: false
-      matrix:
-        # `target` is each runner's native triple; it is passed to cargo (see the build step) so a
-        # runner/target mismatch fails the build loudly instead of silently mislabeling an asset.
-        # `os_arch` is the friendly, triple-free label used for the asset and artifact names.
-        include:
-          - runner: windows-2022
-            target: x86_64-pc-windows-msvc
-            os_arch: windows-x64
-          - runner: windows-11-arm
-            target: aarch64-pc-windows-msvc
-            os_arch: windows-arm64
-          - runner: ubuntu-22.04
-            target: x86_64-unknown-linux-gnu
-            os_arch: linux-x64
-          - runner: ubuntu-22.04-arm
-            target: aarch64-unknown-linux-gnu
-            os_arch: linux-arm64
-          - runner: macos-15-intel
-            target: x86_64-apple-darwin
-            os_arch: macos-x64
-            macos_deployment_target: '10.13'
-          - runner: macos-14
-            target: aarch64-apple-darwin
-            os_arch: macos-arm64
-            macos_deployment_target: '11.0'
+      # The targets of the released package, chosen in `select-package`.
+      matrix: ${{ fromJSON(needs.select-package.outputs.matrix) }}
 
     steps:
+      # Keep the runner's logical paths intact for checkout, caching, artifacts and post steps.
+      # Never repurpose an existing volume or initialize storage on a self-hosted machine.
+      - name: Prepare Windows Arm build storage
+        if: runner.os == 'Windows' && runner.arch == 'ARM64' && runner.environment == 'github-hosted'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ([System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture -ne 'Arm64') {
+            throw 'runner architecture does not match the operating system'
+          }
+
+          $partitions = @(Get-Partition)
+          $volumes = @(Get-Volume)
+          $drives = @(Get-PSDrive -PSProvider FileSystem)
+          if (($partitions | Where-Object DriveLetter -eq 'D') -or
+              ($volumes | Where-Object DriveLetter -eq 'D') -or
+              ($drives | Where-Object Name -eq 'D')) {
+            Write-Host 'D: is already assigned; leaving storage and workspace unchanged'
+            return
+          }
+
+          $disks = @(Get-Disk | Where-Object {
+            $_.BusType -eq 'NVMe' -and $_.PartitionStyle -eq 'RAW' -and
+            -not $_.IsBoot -and -not $_.IsSystem -and
+            -not $_.IsOffline -and -not $_.IsReadOnly -and
+            $_.NumberOfPartitions -eq 0 -and $_.Size -ge 50GB -and
+            $_.Number -notin $partitions.DiskNumber
+          })
+          if ($disks.Count -ne 1) {
+            Write-Host "Found $($disks.Count) eligible raw NVMe disks; leaving storage and workspace unchanged"
+            return
+          }
+
+          $workspace = Get-Item -LiteralPath $env:GITHUB_WORKSPACE -Force
+          if (-not $workspace.PSIsContainer -or
+              ($workspace.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+            Write-Host 'Workspace is not an ordinary directory; leaving storage unchanged'
+            return
+          }
+          $cargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $HOME '.cargo' }
+          if (Test-Path -LiteralPath $cargoHome) {
+            $cargoDirectory = Get-Item -LiteralPath $cargoHome -Force
+            if (-not $cargoDirectory.PSIsContainer -or
+                ($cargoDirectory.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+              Write-Host 'Cargo home is not an ordinary directory; leaving storage unchanged'
+              return
+            }
+          }
+
+          # Create ReFS format drive (Dev Drive) with developer-workload defaults. AV is delayed by default for 
+          # dev drive. Any errors end the job here with a message as the runner is now in an unknown state.  
+          $disk = $disks[0]
+          Write-Host "Initializing unused NVMe disk $($disk.Number) ($($disk.Size) bytes)"
+          $partition = Initialize-Disk -InputObject $disk -PartitionStyle GPT -PassThru |
+            New-Partition -UseMaximumSize -DriveLetter D
+          $volume = $partition | Format-Volume -DevDrive -FileSystem ReFS -NewFileSystemLabel 'Build' -Confirm:$false
+          if ($volume.FileSystem -ne 'ReFS' -or $volume.DriveLetter -ne 'D') {
+            throw 'new build volume is not ReFS on D:'
+          }
+
+          # Preserve files left by pre-job hooks, including hidden entries and links.
+          # Keep the original populated directory as a job-lifetime backup after copying.
+          Set-Location -LiteralPath $env:RUNNER_TEMP
+          [Environment]::CurrentDirectory = $env:RUNNER_TEMP
+          if (@(Get-ChildItem -LiteralPath $workspace.FullName -Force).Count -eq 0) {
+            Move-Item -LiteralPath $workspace.FullName -Destination 'D:\workspace'
+          } else {
+            robocopy $workspace.FullName 'D:\workspace' /E /COPY:DAT /DCOPY:DAT /SL /SJ /R:2 /W:1 /NP
+            if ($LASTEXITCODE -ge 8) { throw "workspace copy failed with robocopy exit code $LASTEXITCODE" }
+            $LASTEXITCODE = 0
+            Move-Item -LiteralPath $workspace.FullName -Destination "$($workspace.FullName).before-refs-$([guid]::NewGuid())"
+          }
+          New-Item -ItemType Junction -Path $workspace.FullName -Target 'D:\workspace' | Out-Null
+
+          # Give rust-cache the physical Cargo path: paths relative to the old C: workspace
+          # would otherwise traverse the junction's parents on D: when GNU tar saves/restores.
+          if (Test-Path -LiteralPath $cargoHome) {
+            Move-Item -LiteralPath $cargoHome -Destination 'D:\cargo-home'
+          } else {
+            New-Item -ItemType Directory -Path 'D:\cargo-home' | Out-Null
+          }
+          New-Item -ItemType Junction -Path $cargoHome -Target 'D:\cargo-home' | Out-Null
+          New-Item -ItemType Directory -Path 'D:\build-temp' | Out-Null
+          "CARGO_HOME=D:\cargo-home" >> $env:GITHUB_ENV
+          "TEMP=D:\build-temp" >> $env:GITHUB_ENV
+          "TMP=D:\build-temp" >> $env:GITHUB_ENV
+          Write-Host 'Workspace, Cargo source caches and compiler temporary files now use D: (ReFS)'
+
       - name: Checkout release tag
         uses: actions/checkout@v6
         with:
@@ -95,14 +187,34 @@ jobs:
       - name: Install build dependencies
         uses: ./.github/actions/install-build-deps
 
+      # Inlined rather than ./.github/actions/prune-rust-toolchains because the checkout is the
+      # release tag, which may predate that action.
+      - name: Prune Rust toolchains
+        shell: bash
+        run: |
+          rustup toolchain install
+          pinned="$(rustup show active-toolchain | tr -d '\r' | cut -d' ' -f1)"
+          rustup default "$pinned"
+          rustup toolchain list --quiet | tr -d '\r' | while read -r toolchain; do
+            if [ "$toolchain" != "$pinned" ]; then
+              rustup toolchain uninstall "$toolchain"
+            fi
+          done
+          rustup toolchain list
+
       - name: Rust cache
         uses: Swatinem/rust-cache@v2.9.1
 
       - name: Build release binary
         shell: pwsh
+        env:
+          PACKAGE: ${{ needs.select-package.outputs.package }}
         run: |
           if ($env:RUNNER_OS -eq 'Windows') {
             $env:RUSTFLAGS = '-C target-feature=+crt-static'
+            # Release tags may predate the toolchain file, so create it outside the checkout.
+            $env:CMAKE_TOOLCHAIN_FILE = Join-Path $env:RUNNER_TEMP 'opus-static-runtime.cmake'
+            Set-Content -LiteralPath $env:CMAKE_TOOLCHAIN_FILE -Value 'set(OPUS_STATIC_RUNTIME ON CACHE BOOL "Build Opus with the static MSVC runtime")'
           }
 
           if ($env:RUNNER_OS -eq 'macOS') {
@@ -110,29 +222,48 @@ jobs:
           }
 
           rustup target add '${{ matrix.target }}'
-          cargo build --locked --release --target '${{ matrix.target }}' --package '${{ needs.select-package.outputs.package }}'
+          cargo build --locked --release --target '${{ matrix.target }}' --package $env:PACKAGE
+          if ($LASTEXITCODE) { throw "cargo build failed with exit code $LASTEXITCODE" }
 
       - name: Package binary
         shell: pwsh
         env:
           PACKAGE: ${{ needs.select-package.outputs.package }}
           VERSION: ${{ needs.select-package.outputs.version }}
+          BINARY: ${{ needs.select-package.outputs.binary }}
+          WINDOWS_EXTENSION: ${{ needs.select-package.outputs.windows_extension }}
+          KIND: ${{ needs.select-package.outputs.kind }}
           TARGET: ${{ matrix.target }}
           OS_ARCH: ${{ matrix.os_arch }}
         run: |
-          $extension = if ($env:RUNNER_OS -eq 'Windows') { '.exe' } else { '' }
-          $binary = Join-Path (Join-Path (Join-Path 'target' $env:TARGET) 'release') "$env:PACKAGE$extension"
-          $assetName = "$env:PACKAGE-$env:VERSION-$env:OS_ARCH.tar.gz"
+          $ErrorActionPreference = 'Stop'
+          $extension = if ($env:RUNNER_OS -eq 'Windows') { $env:WINDOWS_EXTENSION } else { '' }
+          $file = "$env:BINARY$extension"
+          $releaseDirectory = Join-Path (Join-Path 'target' $env:TARGET) 'release'
+          $binary = Join-Path $releaseDirectory $file
           $assetDirectory = 'release-assets'
 
           New-Item -ItemType Directory -Force -Path $assetDirectory | Out-Null
-          Copy-Item $binary (Join-Path $assetDirectory "$env:PACKAGE$extension")
+
+          if ($env:KIND -eq 'activex') {
+            # Named and laid out like the MsRdpEx release assets: `<name>-<version>-<arch>.zip` with the DLL at
+            # its root, `<name>-<version>-<arch>.symbols.zip` with the PDB, and one `checksums` file per release,
+            # written in the publish job.
+            $arch = $env:OS_ARCH -replace '^windows-', ''
+            $symbols = Join-Path $releaseDirectory "$env:BINARY.pdb"
+            Compress-Archive -LiteralPath $binary -DestinationPath (Join-Path $assetDirectory "$env:PACKAGE-$env:VERSION-$arch.zip") -CompressionLevel Optimal
+            Compress-Archive -LiteralPath $symbols -DestinationPath (Join-Path $assetDirectory "$env:PACKAGE-$env:VERSION-$arch.symbols.zip") -CompressionLevel Optimal
+            return
+          }
+
+          $assetName = "$env:PACKAGE-$env:VERSION-$env:OS_ARCH.tar.gz"
+          Copy-Item $binary (Join-Path $assetDirectory $file)
 
           Push-Location $assetDirectory
-          tar -czf $assetName "$env:PACKAGE$extension"
+          tar -czf $assetName $file
           $hash = (Get-FileHash -Algorithm SHA256 $assetName).Hash.ToLowerInvariant()
           "$hash  $assetName" | Set-Content -NoNewline -Encoding ascii "$assetName.sha256"
-          Remove-Item "$env:PACKAGE$extension"
+          Remove-Item $file
           Pop-Location
 
       - name: Upload release asset
@@ -151,7 +282,7 @@ jobs:
     needs: [select-package, build]
     # All-or-nothing on purpose: with `fail-fast: false`, if any one of the matrix legs fails,
     # `needs.build.result` is not 'success' and NO assets are uploaded, rather than publishing a
-    # partial set. The Release itself is already published by release-plz, so a failed build leaves
+    # partial set. The Release itself is already published by release-crates.yml, so a failed build leaves
     # it without binaries; recovery is re-running this workflow. The final `gh release upload
     # --clobber` and the notes step below are both idempotent, so re-runs are safe.
     if: ${{ always() && needs.select-package.outputs.package != '' && needs.build.result == 'success' }}
@@ -164,6 +295,20 @@ jobs:
           pattern: release-assets-*
           path: release-assets
           merge-multiple: true
+
+      - name: Write checksums
+        if: ${{ needs.select-package.outputs.kind == 'activex' }}
+        shell: pwsh
+        working-directory: release-assets
+        run: |
+          # One file for every asset, as the MsRdpEx releases have: `<SHA256>  <file name>` per line.
+          $ErrorActionPreference = 'Stop'
+          # Hash every asset before creating the file, so the listing never includes `checksums` itself.
+          $lines = Get-ChildItem -File | Where-Object Name -ne 'checksums' | Sort-Object Name | ForEach-Object {
+            "$((Get-FileHash -Algorithm SHA256 $_.FullName).Hash)  $($_.Name)"
+          }
+          $lines | Out-File -FilePath checksums -Encoding ascii
+          Get-Content checksums
 
       - name: Upload release assets
         env:
@@ -180,6 +325,7 @@ jobs:
           TAG_NAME: ${{ github.event.release.tag_name || inputs.tag }}
           PACKAGE: ${{ needs.select-package.outputs.package }}
           VERSION: ${{ needs.select-package.outputs.version }}
+          KIND: ${{ needs.select-package.outputs.kind }}
         run: |
           $ErrorActionPreference = 'Stop'
 
@@ -233,14 +379,52 @@ jobs:
           - macOS archives target macOS 10.13 or later on Intel and macOS 11.0 or later on Apple Silicon.
 
           Assets are attached to this release (tag `${PACKAGE}-v${VERSION}`). Don't rely on the `latest` release URL:
-          releases are tagged per package (`ironrdp-agent-v*`, `ironrdp-viewer-v*`), so `latest` may resolve
-          to the other package.
+          releases are tagged per package (`ironrdp-agent-v*`, `ironrdp-viewer-v*`, `ironrdp-activex-v*`), so `latest`
+          may resolve to another package.
           <!-- END prebuilt-binaries -->
           '@
 
+          if ($env:KIND -eq 'activex') {
+            $template = @'
+          <!-- BEGIN prebuilt-binaries -->
+          ## Prebuilt binaries
+
+          Prebuilt archives of the IronRDP ActiveX control are attached to this release, named like the MsRdpEx release assets:
+
+          ${ASSET_LIST}
+
+          Each `.zip` contains `ironrdpax.dll` for one Windows architecture, and each `.symbols.zip` its `ironrdpax.pdb`.
+          The `checksums` file lists the SHA-256 hash of every asset.
+          Use the architecture of the process that hosts the control.
+
+          ### Download, verify and register
+
+          ```powershell
+          $Asset = "<archive name from the list above>"
+          $Base = "https://github.com/Devolutions/IronRDP/releases/download/${PACKAGE}-v${VERSION}"
+          curl.exe -fLO "$Base/$Asset"
+          curl.exe -fLO "$Base/checksums"
+          $Expected = (Select-String -LiteralPath checksums -SimpleMatch "  $Asset").Line.Split(' ')[0]
+          if ((Get-FileHash -Algorithm SHA256 $Asset).Hash -ne $Expected) { throw 'checksum mismatch' }
+          Expand-Archive $Asset -DestinationPath .
+          regsvr32 .\ironrdpax.dll
+          ```
+
+          Registration is needed only for hosts that create the control by its ProgID or CLSID; see the
+          [crate README](https://github.com/Devolutions/IronRDP/tree/${PACKAGE}-v${VERSION}/crates/ironrdp-activex) for
+          hosting it, including with MsRdpEx.
+
+          Assets are attached to this release (tag `${PACKAGE}-v${VERSION}`). Don't rely on the `latest` release URL:
+          releases are tagged per package (`ironrdp-agent-v*`, `ironrdp-viewer-v*`, `ironrdp-activex-v*`), so `latest`
+          may resolve to another package.
+          <!-- END prebuilt-binaries -->
+          '@
+          }
+
           # Build the asset list from the archives actually attached to this release, so it can never
           # drift from the build matrix (adding/renaming a target updates the notes automatically).
-          $assetList = (Get-ChildItem -Path release-assets -Filter *.tar.gz | Sort-Object Name | ForEach-Object { "- ``$($_.Name)``" }) -join "`n"
+          $assetFilter = if ($env:KIND -eq 'activex') { '*.zip' } else { '*.tar.gz' }
+          $assetList = (Get-ChildItem -Path release-assets -Filter $assetFilter | Sort-Object Name | ForEach-Object { "- ``$($_.Name)``" }) -join "`n"
 
           $block = $template.Replace('${PACKAGE}', $env:PACKAGE).Replace('${VERSION}', $env:VERSION).Replace('${ASSET_LIST}', $assetList)
 

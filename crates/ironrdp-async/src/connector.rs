@@ -1,9 +1,8 @@
-use ironrdp_connector::credssp::{CredsspProcessGenerator, CredsspSequence, KerberosConfig};
+use ironrdp_connector::credssp::{CredsspAuth, CredsspProcessGenerator, CredsspSequence, KerberosConfig};
 use ironrdp_connector::sspi::credssp::ClientState;
 use ironrdp_connector::sspi::generator::GeneratorState;
 use ironrdp_connector::{
-    ClientConnector, ClientConnectorState, ConnectionResult, ConnectorError, ConnectorResult, ServerName, State as _,
-    general_err,
+    ClientConnector, ConnectionOutcome, ConnectorError, ConnectorResult, ServerName, State as _, general_err,
 };
 use ironrdp_core::WriteBuf;
 use tracing::{debug, info, instrument, trace, warn};
@@ -57,7 +56,7 @@ pub async fn connect_finalize<S, N>(
     server_name: ServerName,
     server_public_key: Vec<u8>,
     kerberos_config: Option<KerberosConfig>,
-) -> ConnectorResult<ConnectionResult>
+) -> ConnectorResult<ConnectionOutcome>
 where
     S: FramedRead + FramedWrite,
     N: NetworkClient,
@@ -92,6 +91,90 @@ where
 )]
 #[instrument(skip_all)]
 pub async fn connect_finalize_with_multitransport<S, N, H>(
+    upgraded: Upgraded,
+    connector: ClientConnector,
+    framed: &mut Framed<S>,
+    network_client: &mut N,
+    server_name: ServerName,
+    server_public_key: Vec<u8>,
+    kerberos_config: Option<KerberosConfig>,
+    mut multitransport_handler: H,
+) -> ConnectorResult<ConnectionOutcome>
+where
+    S: FramedRead + FramedWrite,
+    N: NetworkClient,
+    H: AsyncFnMut(
+        ironrdp_pdu::rdp::multitransport::MultitransportRequestPdu,
+        bool,
+    ) -> ConnectorResult<ironrdp_connector::MultitransportResult>,
+{
+    Box::pin(finalize_with_multitransport(
+        upgraded,
+        connector,
+        framed,
+        network_client,
+        server_name,
+        server_public_key,
+        kerberos_config,
+        async |request, _data, soft_sync| multitransport_handler(request, soft_sync).await,
+    ))
+    .await
+}
+
+/// Like [`connect_finalize_with_multitransport`], but also hands the handler the request's body as it arrived, after
+/// its security header: the `reserved` field and any data after the security cookie, which the decoded PDU drops.
+///
+/// # Errors
+///
+/// Besides the errors of [`connect_finalize_with_multitransport`], fails, after attempting to report `E_ABORT`, when
+/// the connector holds a pending request but not the body it was decoded from.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "extends the established connection-finalization API with a multitransport callback"
+)]
+#[instrument(skip_all)]
+pub async fn connect_finalize_with_multitransport_data<S, N, H>(
+    upgraded: Upgraded,
+    connector: ClientConnector,
+    framed: &mut Framed<S>,
+    network_client: &mut N,
+    server_name: ServerName,
+    server_public_key: Vec<u8>,
+    kerberos_config: Option<KerberosConfig>,
+    mut multitransport_handler: H,
+) -> ConnectorResult<ConnectionOutcome>
+where
+    S: FramedRead + FramedWrite,
+    N: NetworkClient,
+    H: AsyncFnMut(
+        ironrdp_pdu::rdp::multitransport::MultitransportRequestPdu,
+        Vec<u8>,
+        bool,
+    ) -> ConnectorResult<ironrdp_connector::MultitransportResult>,
+{
+    Box::pin(finalize_with_multitransport(
+        upgraded,
+        connector,
+        framed,
+        network_client,
+        server_name,
+        server_public_key,
+        kerberos_config,
+        async |request, data, soft_sync| {
+            let data = data.ok_or_else(|| general_err!("multitransport is pending without its request data"))?;
+            multitransport_handler(request, data, soft_sync).await
+        },
+    ))
+    .await
+}
+
+/// Shared body of the two multitransport finalizations; the handler gets the request body, or `None` when the
+/// connector did not keep it.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "extends the established connection-finalization API with a multitransport callback"
+)]
+async fn finalize_with_multitransport<S, N, H>(
     _: Upgraded,
     mut connector: ClientConnector,
     framed: &mut Framed<S>,
@@ -100,12 +183,13 @@ pub async fn connect_finalize_with_multitransport<S, N, H>(
     server_public_key: Vec<u8>,
     kerberos_config: Option<KerberosConfig>,
     mut multitransport_handler: H,
-) -> ConnectorResult<ConnectionResult>
+) -> ConnectorResult<ConnectionOutcome>
 where
     S: FramedRead + FramedWrite,
     N: NetworkClient,
     H: AsyncFnMut(
         ironrdp_pdu::rdp::multitransport::MultitransportRequestPdu,
+        Option<Vec<u8>>,
         bool,
     ) -> ConnectorResult<ironrdp_connector::MultitransportResult>,
 {
@@ -124,16 +208,22 @@ where
         .await?;
     }
 
-    let result = loop {
+    let outcome = loop {
         if connector.should_perform_multitransport() {
             let request = connector
                 .multitransport_request()
                 .cloned()
                 .ok_or_else(|| general_err!("multitransport is pending without a request"))?;
+            // A decoded request is at least 24 bytes long, so an empty body was never received: the connector
+            // reached the pending state without going through the request.
+            let request_data = connector
+                .multitransport_request_data()
+                .filter(|data| !data.is_empty())
+                .map(<[u8]>::to_vec);
             let soft_sync = connector
                 .multitransport_soft_sync_negotiated()
                 .ok_or_else(|| general_err!("multitransport is pending without Soft-Sync state"))?;
-            let result = match multitransport_handler(request, soft_sync).await {
+            let result = match multitransport_handler(request, request_data, soft_sync).await {
                 Ok(result) => result,
                 Err(error) => {
                     if let Err(response_error) = complete_multitransport(
@@ -157,14 +247,19 @@ where
 
         single_sequence_step(framed, &mut connector, &mut buf).await?;
 
-        if let ClientConnectorState::Connected { result } = connector.state {
-            break result;
+        if let Some(outcome) = connector.state.take_outcome() {
+            break outcome;
         }
     };
 
-    info!("Connected with success");
+    match &outcome {
+        ConnectionOutcome::Connected(_) => info!("Connected with success"),
+        ConnectionOutcome::Redirected(redirection) => {
+            info!(session_id = redirection.session_id, "Server redirected the connection");
+        }
+    }
 
-    Ok(result)
+    Ok(outcome)
 }
 
 /// Sends the response for the connector's pending multitransport request.
@@ -217,15 +312,57 @@ pub async fn perform_credssp<S, N>(
     framed: &mut Framed<S>,
     network_client: &mut N,
     buf: &mut WriteBuf,
-    mut sequence: CredsspSequence,
-    mut ts_request: ironrdp_connector::sspi::credssp::TsRequest,
+    sequence: CredsspSequence,
+    ts_request: ironrdp_connector::sspi::credssp::TsRequest,
 ) -> ConnectorResult<()>
 where
     S: FramedRead + FramedWrite,
     N: NetworkClient,
 {
+    if sequence.remote_guard_enabled() {
+        return Err(general_err!(
+            "RCG requires perform_credssp_with_context and complete_credssp"
+        ));
+    }
+    perform_credssp_with_context(framed, network_client, buf, sequence, ts_request).await?;
+    Ok(())
+}
+
+/// Runs NLA without discarding the authenticated context.
+///
+/// Pass the returned sequence to [`ClientConnector::complete_credssp`] before continuing RDP.
+/// A sequence that [uses a security provider](CredsspSequence::uses_security_provider) processes each server message
+/// through [`NetworkClient::run_blocking`].
+#[instrument(level = "trace", skip_all)]
+pub async fn perform_credssp_with_context<S, N>(
+    framed: &mut Framed<S>,
+    network_client: &mut N,
+    buf: &mut WriteBuf,
+    mut sequence: CredsspSequence,
+    mut ts_request: ironrdp_connector::sspi::credssp::TsRequest,
+) -> ConnectorResult<CredsspSequence>
+where
+    S: FramedRead + FramedWrite,
+    N: NetworkClient,
+{
     loop {
-        let client_state = {
+        let client_state = if sequence.uses_security_provider() {
+            let (returned, client_state) = network_client
+                .run_blocking(move || {
+                    let client_state = match sequence.process_ts_request(ts_request).start() {
+                        GeneratorState::Completed(client_state) => client_state.map_err(|e| {
+                            ConnectorError::new("CredSSP", ironrdp_connector::ConnectorErrorKind::Credssp(e))
+                        }),
+                        GeneratorState::Suspended(_) => {
+                            Err(general_err!("CredSSP security provider requested a network request"))
+                        }
+                    };
+                    (sequence, client_state)
+                })
+                .await?;
+            sequence = returned;
+            client_state?
+        } else {
             let mut generator = sequence.process_ts_request(ts_request);
             trace!("resolving network");
             resolve_generator(&mut generator, network_client).await?
@@ -263,7 +400,7 @@ where
         }
     }
 
-    Ok(())
+    Ok(sequence)
 }
 
 #[instrument(level = "trace", skip_all)]
@@ -282,25 +419,17 @@ where
 {
     assert!(connector.should_perform_credssp());
 
-    let selected_protocol = match connector.state {
-        ClientConnectorState::Credssp { selected_protocol, .. } => selected_protocol,
-        _ => return Err(general_err!("invalid connector state for CredSSP sequence")),
-    };
-
     debug!(connector.state = connector.state.name(), "Begin CredSSP");
 
-    let (sequence, ts_request) = CredsspSequence::init(
-        connector.config.credentials.clone(),
-        connector.config.domain.as_deref(),
-        selected_protocol,
+    let (sequence, ts_request) = CredsspSequence::init_for_connector(
+        connector,
         server_name,
         server_public_key,
-        kerberos_config,
+        kerberos_config.map_or(CredsspAuth::Ntlm, |config| CredsspAuth::Negotiate(Some(config))),
     )?;
 
-    perform_credssp(framed, network_client, buf, sequence, ts_request).await?;
-
-    connector.mark_credssp_as_done();
+    let sequence = perform_credssp_with_context(framed, network_client, buf, sequence, ts_request).await?;
+    connector.complete_credssp(sequence)?;
 
     Ok(())
 }

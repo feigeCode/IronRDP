@@ -1,26 +1,26 @@
 use alloc::boxed::Box;
-use alloc::collections::BTreeSet;
 use alloc::collections::btree_map::BTreeMap;
+use alloc::collections::{BTreeSet, VecDeque};
 use alloc::vec::Vec;
 use core::any::TypeId;
 use core::fmt;
 
-use crate::alloc::borrow::ToOwned as _;
-use crate::complete_data::CompleteData;
 use ironrdp_core::{Decode as _, DecodeResult, ReadCursor, impl_as_any};
 use ironrdp_pdu::{self as pdu, decode_err, encode_err, pdu_other_err};
 use ironrdp_svc::{ChannelFlags, CompressionCondition, SvcClientProcessor, SvcMessage, SvcProcessor};
 use pdu::PduResult;
 use pdu::gcc::ChannelName;
-use tracing::debug;
+use tracing::{debug, trace, warn};
 
+use crate::alloc::borrow::ToOwned as _;
+use crate::complete_data::{CompleteData, Reassembly};
 use crate::pdu::{
     CapabilitiesResponsePdu, CapsVersion, ClosePdu, CreateResponsePdu, CreationStatus, DrdynvcClientPdu,
     DrdynvcDataPdu, DrdynvcServerPdu, SoftSyncResponsePdu, SoftSyncTunnelType,
 };
 use crate::{
-    DvcMessage, DvcMessageBatch, DvcProcessor, DynamicChannelId, DynamicChannelMut, DynamicChannelName,
-    DynamicChannelRef, encode_dvc_messages,
+    DEFAULT_MAX_MESSAGE_SIZE, DvcMessage, DvcMessageBatch, DvcProcessor, DynamicChannelId, DynamicChannelMut,
+    DynamicChannelName, DynamicChannelRef, encode_dvc_messages,
 };
 
 pub trait DvcClientProcessor: DvcProcessor {}
@@ -39,6 +39,26 @@ pub trait DvcChannelListener: Send {
 }
 
 pub type DynamicChannelListener = Box<dyn DvcChannelListener>;
+
+/// Listener creating a new processor for every channel opened with its name.
+struct FactoryListener<F> {
+    channel_name: DynamicChannelName,
+    factory: F,
+}
+
+impl<T, F> DvcChannelListener for FactoryListener<F>
+where
+    T: DvcClientProcessor + 'static,
+    F: FnMut() -> T + Send,
+{
+    fn channel_name(&self) -> &str {
+        &self.channel_name
+    }
+
+    fn create(&mut self, _channel_id: DynamicChannelId) -> Option<Box<dyn DvcClientProcessor>> {
+        Some(Box::new((self.factory)()))
+    }
+}
 
 /// For pre-registered DVC
 struct OnceListener {
@@ -73,6 +93,8 @@ impl DvcChannelListener for OnceListener {
 struct DynamicVirtualChannel {
     channel_processor: Box<dyn DvcClientProcessor + Send>,
     complete_data: CompleteData,
+    /// The channel's message limit, resolved when the channel is created.
+    max_message_size: usize,
     /// The channel ID assigned by the server.
     ///
     /// `Some` only after [`DynamicVirtualChannel::start`] has succeeded.
@@ -88,10 +110,16 @@ impl Drop for DynamicVirtualChannel {
 }
 
 impl DynamicVirtualChannel {
-    fn from_boxed(processor: Box<dyn DvcClientProcessor + Send>) -> Self {
+    /// `max_message_size` applies only when the processor sets no limit of its own.
+    fn from_boxed(processor: Box<dyn DvcClientProcessor + Send>, max_message_size: Option<usize>) -> Self {
+        let max_message_size = processor
+            .max_message_size()
+            .or(max_message_size)
+            .unwrap_or(DEFAULT_MAX_MESSAGE_SIZE);
         Self {
             channel_processor: processor,
             complete_data: CompleteData::new(),
+            max_message_size,
             channel_id: None,
         }
     }
@@ -106,13 +134,26 @@ impl DynamicVirtualChannel {
         Ok(messages)
     }
 
-    fn process(&mut self, pdu: DrdynvcDataPdu) -> PduResult<Vec<DvcMessage>> {
+    /// Returns `None` for a message over the channel's limit, which the caller answers by closing the channel.
+    fn process(&mut self, pdu: DrdynvcDataPdu) -> PduResult<Option<Vec<DvcMessage>>> {
         let channel_id = pdu.channel_id();
-        let complete_data = self.complete_data.process_data(pdu).map_err(|e| decode_err!(e))?;
-        if let Some(complete_data) = complete_data {
-            self.channel_processor.process(channel_id, &complete_data)
-        } else {
-            Ok(Vec::new())
+        match self
+            .complete_data
+            .process_data(self.max_message_size, pdu)
+            .map_err(|e| decode_err!(e))?
+        {
+            Reassembly::Pending => Ok(Some(Vec::new())),
+            Reassembly::Complete(message) => self.channel_processor.process(channel_id, &message).map(Some),
+            Reassembly::TooLarge(size) => {
+                warn!(
+                    channel_id,
+                    size,
+                    limit = self.max_message_size,
+                    channel_name = self.channel_name(),
+                    "Closing dynamic channel because its message limit was exceeded"
+                );
+                Ok(None)
+            }
         }
     }
 
@@ -121,17 +162,28 @@ impl DynamicVirtualChannel {
     }
 }
 
+/// Recent channels the client closed or declined, remembered to tolerate data the server sent before it saw
+/// the close or the decline.
+const MAX_CLIENT_CLOSED_CHANNELS: usize = 64;
+
 /// DRDYNVC Static Virtual Channel (the Remote Desktop Protocol: Dynamic Virtual Channel Extension)
 ///
 /// It adds support for dynamic virtual channels (DVC).
 pub struct DrdynvcClient {
     dynamic_channels: DynamicChannelSet,
+    max_transport_message_size: Option<usize>,
     /// Indicates whether the capability request/response handshake has been completed.
     cap_handshake_done: bool,
     available_tunnels: BTreeSet<SoftSyncTunnelType>,
+    /// Tunnels the server was told are ready but that the client is still setting up.
+    pending_tunnels: BTreeSet<SoftSyncTunnelType>,
+    /// A Soft-Sync request that selected a pending tunnel, answered once that tunnel is settled.
+    deferred_soft_sync: Option<crate::pdu::SoftSyncRequestPdu>,
     tunnel_channels: BTreeMap<DynamicChannelId, SoftSyncTunnelType>,
     switched_tunnels: BTreeSet<SoftSyncTunnelType>,
     soft_sync_complete: bool,
+    /// Recent channels the client closed or declined, and their tunnels, ordered from oldest to newest.
+    client_closed: VecDeque<(DynamicChannelId, Option<SoftSyncTunnelType>)>,
 }
 
 impl fmt::Debug for DrdynvcClient {
@@ -155,16 +207,66 @@ impl DrdynvcClient {
     pub fn new() -> Self {
         Self {
             dynamic_channels: DynamicChannelSet::new(),
+            max_transport_message_size: None,
             cap_handshake_done: false,
             available_tunnels: BTreeSet::new(),
+            pending_tunnels: BTreeSet::new(),
+            deferred_soft_sync: None,
             tunnel_channels: BTreeMap::new(),
             switched_tunnels: BTreeSet::new(),
             soft_sync_complete: false,
+            client_closed: VecDeque::new(),
         }
+    }
+
+    /// Bounds inbound static-channel reassembly before any dynamic-channel dispatch.
+    ///
+    /// This limit covers each DRDYNVC carrier message, excluding its SVC header.
+    /// Configure it before constructing the static channel.
+    /// Per-DVC message limits remain independent because a dynamic message can span carriers.
+    #[must_use]
+    pub fn with_max_transport_message_size(mut self, max_message_size: usize) -> Self {
+        self.max_transport_message_size = Some(max_message_size);
+        self
+    }
+
+    /// Bounds the messages of each dynamic channel whose processor sets no limit of its own.
+    ///
+    /// Without this, [`DEFAULT_MAX_MESSAGE_SIZE`] applies.
+    /// Pass a larger value to accept bigger messages, including on channels whose processor the caller cannot change.
+    /// A message over the limit, declared or received, closes its channel, and the session goes on without it.
+    /// It applies to channels opened after the call.
+    #[must_use]
+    pub fn with_max_message_size(mut self, max_message_size: usize) -> Self {
+        self.dynamic_channels.max_message_size = Some(max_message_size);
+        self
+    }
+
+    /// Checks for a registered listener or active channel, including untyped listeners.
+    pub fn has_channel_name(&self, name: &str) -> bool {
+        self.dynamic_channels.listeners.contains_key(name)
+            || self
+                .dynamic_channels
+                .active_channels
+                .values()
+                .any(|channel| channel.channel_name() == name)
+    }
+
+    /// Checks whether a registered listener has the given name and processor type.
+    pub fn has_channel_name_of_type<T: DvcClientProcessor + 'static>(&self, name: &str) -> bool {
+        self.dynamic_channels
+            .listeners
+            .get(name)
+            .is_some_and(|entry| entry.type_id == Some(TypeId::of::<T>()))
     }
 
     /// Registers a pre-initialized dynamic virtual channel with the [`DrdynvcClient`],
     /// making it available for immediate use when the session starts.
+    ///
+    /// A channel that closes, whether the server or the client closes it, is kept and started
+    /// again on the server's next Create Request (xrdp reopens every channel after a
+    /// Deactivation-Reactivation Sequence), so the processor must accept
+    /// [`DvcProcessor::start`] after [`DvcProcessor::close`].
     ///
     /// # Note
     ///
@@ -182,6 +284,9 @@ impl DrdynvcClient {
     /// Attaches a pre-initialized dynamic virtual channel with the [`DrdynvcClient`],
     /// making it available for immediate use when the session starts.
     ///
+    /// A channel that closes is kept and started again on the server's next Create Request,
+    /// as with [`DrdynvcClient::with_dynamic_channel`].
+    ///
     /// # Note
     ///
     /// If a listener or a pre-registered channel with the same name already exists,
@@ -193,12 +298,45 @@ impl DrdynvcClient {
         self.dynamic_channels.register_once(channel);
     }
 
+    /// Registers a dynamic virtual channel whose processor is recreated by `factory` each time
+    /// the server opens the channel, for channels that start over from a fresh processor.
+    ///
+    /// Like [`DrdynvcClient::with_dynamic_channel`], the active processor can be looked up by type
+    /// with [`DrdynvcClient::get_dvc`].
+    ///
+    /// # Note
+    ///
+    /// If a listener or a pre-registered channel with the same name already exists,
+    /// it will be silently overwritten.
+    #[must_use]
+    pub fn with_dynamic_channel_factory<T, F>(mut self, channel_name: impl Into<DynamicChannelName>, factory: F) -> Self
+    where
+        T: DvcClientProcessor + 'static,
+        F: FnMut() -> T + Send + 'static,
+    {
+        self.attach_dynamic_channel_factory(channel_name, factory);
+        self
+    }
+
+    /// Attaches a factory that creates a fresh processor for each opening.
+    ///
+    /// If a listener or a pre-registered channel with the same name already exists, it will be silently overwritten.
+    pub fn attach_dynamic_channel_factory<T, F>(&mut self, channel_name: impl Into<DynamicChannelName>, factory: F)
+    where
+        T: DvcClientProcessor + 'static,
+        F: FnMut() -> T + Send + 'static,
+    {
+        self.dynamic_channels.register_factory(channel_name.into(), factory);
+    }
+
     pub fn attach_established_dynamic_channel<T>(&mut self, channel_id: DynamicChannelId, channel: T) -> PduResult<()>
     where
         T: DvcClientProcessor + 'static,
     {
         self.dynamic_channels
-            .attach_established_channel(channel_id, Box::new(channel))
+            .attach_established_channel(channel_id, Box::new(channel))?;
+        self.client_closed.retain(|(closed_id, _)| *closed_id != channel_id);
+        Ok(())
     }
 
     /// Bind a listener.
@@ -308,9 +446,55 @@ impl DrdynvcClient {
         SvcMessage::from(caps_response)
     }
 
+    /// Closes a dynamic channel on the client's initiative and returns the Close PDU to send.
+    ///
+    /// Recent closes are remembered to discard data the server sent before receiving the Close PDU.
+    /// The server does not acknowledge a client-initiated close.
     pub fn close_channel(&mut self, channel_id: u32) -> Option<SvcMessage> {
+        self.client_close(channel_id).map(|(message, _)| message)
+    }
+
+    /// Closes a dynamic channel like [`Self::close_channel`], returning the Close PDU as a batch with
+    /// the Soft-Sync tunnel the channel was bound to.
+    ///
+    /// Once Soft-Sync moved a channel to a multitransport tunnel, its PDUs travel on that tunnel, so
+    /// the caller sends the batch there when a tunnel is returned, and over DRDYNVC otherwise.
+    pub fn close_channel_batch(
+        &mut self,
+        channel_id: DynamicChannelId,
+    ) -> Option<(DvcMessageBatch, Option<SoftSyncTunnelType>)> {
+        let (message, tunnel) = self.client_close(channel_id)?;
+        Some((DvcMessageBatch::new(channel_id, alloc::vec![message]), tunnel))
+    }
+
+    /// Closes a channel on the client's initiative and returns its Close PDU and previous tunnel.
+    fn client_close(&mut self, channel_id: DynamicChannelId) -> Option<(SvcMessage, Option<SoftSyncTunnelType>)> {
+        let tunnel = self.tunnel_channels.get(&channel_id).copied();
+        let message = self.remove_channel(channel_id)?;
+        self.remember_client_close(channel_id, tunnel);
+        Some((message, tunnel))
+    }
+
+    /// Remember a channel the client closed or declined, so that data the server sent before seeing the
+    /// close or the decline is dropped instead of failing the connection.
+    ///
+    /// A channel remembered again on the same transport (a server can offer the same channel after every
+    /// reactivation) moves to the newest end of the history instead of taking another entry.
+    fn remember_client_close(&mut self, channel_id: DynamicChannelId, tunnel: Option<SoftSyncTunnelType>) {
+        self.client_closed.retain(|closed| *closed != (channel_id, tunnel));
+        self.client_closed.push_back((channel_id, tunnel));
+        // MS-RDPEDYC 3.2.5.2 specifies no server acknowledgement of a client-initiated close.
+        // Bound the history by forgetting the oldest close, regardless of the server's ID order.
+        if MAX_CLIENT_CLOSED_CHANNELS < self.client_closed.len() {
+            self.client_closed.pop_front();
+        }
+    }
+
+    fn remove_channel(&mut self, channel_id: u32) -> Option<SvcMessage> {
         self.tunnel_channels.remove(&channel_id);
-        self.dynamic_channels.remove_by_channel_id(channel_id)?;
+        if !self.dynamic_channels.remove_by_channel_id(channel_id) {
+            return None;
+        }
         Some(SvcMessage::from(DrdynvcClientPdu::Close(ClosePdu::new(channel_id))))
     }
 
@@ -328,6 +512,66 @@ impl DrdynvcClient {
     /// to it by a prior Soft-Sync exchange are unaffected.
     pub fn disable_soft_sync_tunnel(&mut self, tunnel_type: SoftSyncTunnelType) {
         self.available_tunnels.remove(&tunnel_type);
+    }
+
+    /// Marks a multitransport tunnel as being set up after its Initiate Multitransport Response was sent.
+    ///
+    /// The server may send a Soft-Sync request that selects the tunnel before the client has it.
+    /// Such a request is held, and answered by [`Self::settle_soft_sync_tunnel`].
+    pub fn expect_soft_sync_tunnel(&mut self, tunnel_type: SoftSyncTunnelType) {
+        self.pending_tunnels.insert(tunnel_type);
+    }
+
+    /// Ends the setup of a tunnel passed to [`Self::expect_soft_sync_tunnel`]: it is ready when `ready` is true, and
+    /// unavailable otherwise.
+    ///
+    /// Returns the Soft-Sync response of a held request once no tunnel it selects is still being set up.
+    ///
+    /// A held request that selects `tunnel_type` when it is not ready is dropped without a response, which leaves every
+    /// dynamic channel on DRDYNVC (MS-RDPEDYC 3.2.5.3.1); data the server already sent on that tunnel is lost.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the held request selects another tunnel that is not ready, as [`Self::process`] does.
+    pub fn settle_soft_sync_tunnel(
+        &mut self,
+        tunnel_type: SoftSyncTunnelType,
+        ready: bool,
+    ) -> PduResult<Option<SvcMessage>> {
+        self.pending_tunnels.remove(&tunnel_type);
+        if ready {
+            self.available_tunnels.insert(tunnel_type);
+        } else {
+            self.available_tunnels.remove(&tunnel_type);
+        }
+        match self.deferred_soft_sync.take() {
+            Some(request) if self.waits_on_pending_tunnel(&request) => {
+                self.deferred_soft_sync = Some(request);
+                Ok(None)
+            }
+            Some(request)
+                if !ready
+                    && request
+                        .channel_lists()
+                        .iter()
+                        .any(|list| list.tunnel_type() == tunnel_type) =>
+            {
+                warn!(
+                    ?tunnel_type,
+                    "A Soft-Sync request selects a tunnel that failed; leaving every dynamic channel on DRDYNVC"
+                );
+                Ok(None)
+            }
+            Some(request) => self.process_soft_sync_request(request).map(Some),
+            None => Ok(None),
+        }
+    }
+
+    /// Whether `request` selects a tunnel still being set up and not otherwise ready.
+    fn waits_on_pending_tunnel(&self, request: &crate::pdu::SoftSyncRequestPdu) -> bool {
+        request.channel_lists().iter().any(|list| {
+            self.pending_tunnels.contains(&list.tunnel_type()) && !self.available_tunnels.contains(&list.tunnel_type())
+        })
     }
 
     /// Returns whether the client has produced its Soft-Sync response and activated
@@ -376,6 +620,13 @@ impl DrdynvcClient {
         match pdu {
             DrdynvcServerPdu::Data(data) => {
                 let channel_id = data.channel_id();
+                if self.client_closed.contains(&(channel_id, Some(tunnel_type))) {
+                    trace!(
+                        channel_id,
+                        "Dropping tunneled DVC data for a channel the client closed or declined"
+                    );
+                    return Ok(DvcMessageBatch::new(channel_id, Vec::new()));
+                }
                 let selected_tunnel =
                     self.tunnel_channels.get(&channel_id).copied().ok_or_else(|| {
                         pdu_other_err!("received tunneled data for a channel not selected by Soft-Sync")
@@ -402,7 +653,7 @@ impl DrdynvcClient {
                     ));
                 }
                 let channel_id = create_request.channel_id();
-                let (created, messages) = self.process_create(create_request)?;
+                let (created, messages) = self.process_create(create_request, Some(tunnel_type))?;
                 if created {
                     self.tunnel_channels.insert(channel_id, tunnel_type);
                 }
@@ -421,8 +672,13 @@ impl DrdynvcClient {
     }
 
     /// Opens the requested dynamic channel and builds its Create Response, followed by any
-    /// start messages. Also returns whether the channel was opened.
-    fn process_create(&mut self, create_request: crate::pdu::CreateRequestPdu) -> PduResult<(bool, Vec<SvcMessage>)> {
+    /// start messages. Also returns whether the channel was opened. `tunnel` is the Soft-Sync
+    /// tunnel the request arrived on, or `None` for the static channel.
+    fn process_create(
+        &mut self,
+        create_request: crate::pdu::CreateRequestPdu,
+        tunnel: Option<SoftSyncTunnelType>,
+    ) -> PduResult<(bool, Vec<SvcMessage>)> {
         let channel_id = create_request.channel_id();
         let channel_name = create_request.into_channel_name();
         let mut responses = Vec::new();
@@ -444,6 +700,19 @@ impl DrdynvcClient {
                 (CreationStatus::NO_LISTENER, Vec::new())
             };
 
+        if creation_status == CreationStatus::OK {
+            // The server reused the ID of a channel the client closed or declined, which settles that.
+            self.client_closed.retain(|(closed_id, _)| *closed_id != channel_id);
+        } else if self.dynamic_channels.get_by_channel_id(channel_id).is_none() {
+            // A server can send data on a channel before it sees the client decline it in the Create
+            // Response: GNOME Remote Desktop does this for AUDIO_PLAYBACK_DVC right after its Create
+            // Request. Declining closes the channel from this side, so that data, on the transport the
+            // request came on, is dropped as for a channel the client closed, rather than ending the
+            // session. (FreeRDP's client ignores data for any channel it doesn't know.) A channel
+            // already attached under the ID, as a recorded session's is, stays open and keeps its data.
+            self.remember_client_close(channel_id, tunnel);
+        }
+
         let create_response = DrdynvcClientPdu::Create(CreateResponsePdu::new(channel_id, creation_status));
         debug!("Send DVC Create Response PDU: {create_response:?}");
         responses.push(SvcMessage::from(create_response));
@@ -461,7 +730,8 @@ impl DrdynvcClient {
     /// Closes a dynamic channel at the server's request. The Close response is only sent for a
     /// channel that was open.
     fn process_close(&mut self, channel_id: DynamicChannelId) -> Vec<SvcMessage> {
-        let Some(close_response) = self.close_channel(channel_id) else {
+        self.client_closed.retain(|(closed_id, _)| *closed_id != channel_id);
+        let Some(close_response) = self.remove_channel(channel_id) else {
             return Vec::new();
         };
         debug!(channel_id, "Send DVC Close Response PDU");
@@ -470,11 +740,20 @@ impl DrdynvcClient {
 
     fn process_data(&mut self, data: DrdynvcDataPdu) -> PduResult<Vec<SvcMessage>> {
         let channel_id = data.channel_id();
-        let messages = self
+        let processed = self
             .dynamic_channels
             .get_by_channel_id_mut(channel_id)
             .ok_or_else(|| pdu_other_err!("access to non existing DVC channel"))?
             .process(data)?;
+        let Some(messages) = processed else {
+            // An oversized message closes only its channel, as on the server. The peer still sends the rest of the
+            // message, which is then dropped as data for a channel the client closed.
+            return Ok(self
+                .client_close(channel_id)
+                .map(|(close, _)| close)
+                .into_iter()
+                .collect());
+        };
 
         encode_dvc_messages(channel_id, messages, ChannelFlags::empty()).map_err(|e| encode_err!(e))
     }
@@ -485,6 +764,7 @@ impl DrdynvcClient {
         }
 
         let mut tunnel_channels = BTreeMap::new();
+        let mut closed_on_tunnels = Vec::new();
         let mut tunnels_to_switch = Vec::new();
         for list in request.channel_lists() {
             // MS-RDPEDYC 3.2.5.3.1: the server manager starts sending data for these channels
@@ -496,12 +776,17 @@ impl DrdynvcClient {
 
             // The server lists every channel it intends to move, including channels this client
             // declined with NO_LISTENER: Windows lists CoreInput, MouseCursor, Video and Geometry
-            // next to the graphics pipeline. Those channels carry no data, so they are skipped
-            // one by one. Refusing the whole tunnel because of them would leave the channels
-            // this client did open stranded on TCP while the server already sends on the tunnel.
+            // next to the graphics pipeline. Those channels are not bound to the tunnel, and data the
+            // server already sent for them there is dropped. Refusing the whole tunnel because of them
+            // would leave the channels this client did open stranded on TCP while the server already
+            // sends on the tunnel.
             for channel_id in list.channel_ids() {
                 if self.dynamic_channels.get_by_channel_id(*channel_id).is_some() {
                     tunnel_channels.insert(*channel_id, list.tunnel_type());
+                } else if self.client_closed.contains(&(*channel_id, None)) {
+                    // Closed or declined by this client while the server was choosing tunnels: the
+                    // server may already send its data on the tunnel, and that data is dropped as well.
+                    closed_on_tunnels.push((*channel_id, list.tunnel_type()));
                 } else {
                     debug!(
                         channel_id,
@@ -511,6 +796,12 @@ impl DrdynvcClient {
                 }
             }
             tunnels_to_switch.push(list.tunnel_type());
+        }
+
+        // Remembered only once every listed channel was checked: remembering one can forget the
+        // oldest entry of the history, which may be a channel listed after it.
+        for (channel_id, tunnel_type) in closed_on_tunnels {
+            self.remember_client_close(channel_id, Some(tunnel_type));
         }
 
         self.switched_tunnels = tunnels_to_switch.iter().copied().collect();
@@ -540,7 +831,19 @@ impl SvcProcessor for DrdynvcClient {
         CompressionCondition::WhenRdpDataIsCompressed
     }
 
+    fn max_message_size(&self) -> Option<usize> {
+        self.max_transport_message_size
+    }
+
     fn process(&mut self, payload: &[u8]) -> PduResult<Vec<SvcMessage>> {
+        if self
+            .max_transport_message_size
+            .is_some_and(|limit| limit < payload.len())
+        {
+            return Err(pdu_other_err!(
+                "DRDYNVC carrier message exceeds configured maximum size"
+            ));
+        }
         let pdu = decode_dvc_message(payload).map_err(|e| decode_err!(e))?;
         let mut responses = Vec::new();
 
@@ -560,7 +863,7 @@ impl SvcProcessor for DrdynvcClient {
                     responses.push(self.create_capabilities_response(CapsVersion::V2));
                 }
 
-                let (_, messages) = self.process_create(create_request)?;
+                let (_, messages) = self.process_create(create_request, None)?;
                 responses.extend(messages);
             }
             DrdynvcServerPdu::Close(close) => {
@@ -568,6 +871,13 @@ impl SvcProcessor for DrdynvcClient {
                 responses.extend(self.process_close(close.channel_id()));
             }
             DrdynvcServerPdu::Data(data) => {
+                if self.client_closed.contains(&(data.channel_id(), None)) {
+                    trace!(
+                        channel_id = data.channel_id(),
+                        "Dropping DVC data for a channel the client closed or declined"
+                    );
+                    return Ok(responses);
+                }
                 if self.tunnel_channels.contains_key(&data.channel_id()) {
                     return Err(pdu_other_err!("received TCP data for a channel selected by Soft-Sync"));
                 }
@@ -575,7 +885,18 @@ impl SvcProcessor for DrdynvcClient {
             }
             DrdynvcServerPdu::SoftSyncRequest(request) => {
                 debug!("Got DVC Soft-Sync Request PDU: {request:?}");
-                responses.push(self.process_soft_sync_request(request)?);
+                if self.deferred_soft_sync.is_some() {
+                    // A retransmission of the held request must not end the session; the held one is answered once
+                    // its tunnel is settled. Without a held request, `process_soft_sync_request` refuses a duplicate.
+                    debug!("Ignoring a Soft-Sync request received while another is held");
+                } else if self.waits_on_pending_tunnel(&request) {
+                    debug!(
+                        "Soft-Sync request selects a tunnel still being set up; answering it once the tunnel is settled"
+                    );
+                    self.deferred_soft_sync = Some(request);
+                } else {
+                    responses.push(self.process_soft_sync_request(request)?);
+                }
             }
         }
 
@@ -587,12 +908,22 @@ struct ListenerEntry {
     listener: DynamicChannelListener,
     /// `Some` only for channels registered via `with_dynamic_channel<T>()`.
     type_id: Option<TypeId>,
+    /// Whether the listener's single processor is kept on close for the server to reopen;
+    /// set only for channels registered via `with_dynamic_channel<T>()`.
+    reopens: bool,
+    /// A pre-registered channel the server closed, kept for it to open again under this
+    /// name (xrdp closes and reopens every channel after a Deactivation-Reactivation
+    /// Sequence). `None` while the listener still holds its processor or the channel is open.
+    closed: Option<DynamicVirtualChannel>,
 }
 
 struct DynamicChannelSet {
     listeners: BTreeMap<DynamicChannelName, ListenerEntry>,
     active_channels: BTreeMap<DynamicChannelId, DynamicVirtualChannel>,
     type_id_to_channel_id: BTreeMap<TypeId, DynamicChannelId>,
+    /// Message limit for channels whose processor sets none.
+    /// `None` leaves them at [`DEFAULT_MAX_MESSAGE_SIZE`].
+    max_message_size: Option<usize>,
 }
 
 impl DynamicChannelSet {
@@ -602,6 +933,7 @@ impl DynamicChannelSet {
             listeners: BTreeMap::new(),
             active_channels: BTreeMap::new(),
             type_id_to_channel_id: BTreeMap::new(),
+            max_message_size: None,
         }
     }
 
@@ -612,6 +944,8 @@ impl DynamicChannelSet {
             ListenerEntry {
                 listener: Box::new(listener),
                 type_id: None,
+                reopens: false,
+                closed: None,
             },
         );
     }
@@ -623,6 +957,24 @@ impl DynamicChannelSet {
             ListenerEntry {
                 listener: Box::new(OnceListener::new(channel)),
                 type_id: Some(TypeId::of::<T>()),
+                reopens: true,
+                closed: None,
+            },
+        );
+    }
+
+    fn register_factory<T, F>(&mut self, channel_name: DynamicChannelName, factory: F)
+    where
+        T: DvcClientProcessor + 'static,
+        F: FnMut() -> T + Send + 'static,
+    {
+        self.listeners.insert(
+            channel_name.clone(),
+            ListenerEntry {
+                listener: Box::new(FactoryListener { channel_name, factory }),
+                type_id: Some(TypeId::of::<T>()),
+                reopens: false,
+                closed: None,
             },
         );
     }
@@ -636,7 +988,7 @@ impl DynamicChannelSet {
             return Err(pdu_other_err!("dynamic channel ID is already attached"));
         }
 
-        let mut channel = DynamicVirtualChannel::from_boxed(channel);
+        let mut channel = DynamicVirtualChannel::from_boxed(channel, self.max_message_size);
         let _messages = channel.start(channel_id)?;
         self.active_channels.insert(channel_id, channel);
         Ok(())
@@ -648,13 +1000,15 @@ impl DynamicChannelSet {
         channel_id: DynamicChannelId,
     ) -> Option<&mut DynamicVirtualChannel> {
         let entry = self.listeners.get_mut(name)?;
-        let processor = entry.listener.create(channel_id)?;
+        let dvc = match entry.listener.create(channel_id) {
+            Some(processor) => DynamicVirtualChannel::from_boxed(processor, self.max_message_size),
+            None => entry.closed.take()?,
+        };
 
         if let Some(type_id) = entry.type_id {
             self.type_id_to_channel_id.insert(type_id, channel_id);
         }
 
-        let dvc = DynamicVirtualChannel::from_boxed(processor);
         // `dvc.channel_id` stays `None` here — it is set by `DynamicVirtualChannel::start`
         // on success, so `Drop` only invokes `close` for channels that were actually opened.
         let dvc = match self.active_channels.entry(channel_id) {
@@ -681,7 +1035,7 @@ impl DynamicChannelSet {
     fn has_listener_by_type_id(&self, type_id: TypeId) -> bool {
         self.listeners
             .values()
-            .any(|entry| entry.type_id == Some(type_id) && entry.listener.is_available())
+            .any(|entry| entry.type_id == Some(type_id) && (entry.listener.is_available() || entry.closed.is_some()))
     }
 
     fn get_by_channel_id(&self, id: DynamicChannelId) -> Option<&DynamicVirtualChannel> {
@@ -692,17 +1046,31 @@ impl DynamicChannelSet {
         self.active_channels.get_mut(&id)
     }
 
-    fn remove_by_channel_id(&mut self, id: DynamicChannelId) -> Option<DynamicVirtualChannel> {
-        self.active_channels.remove(&id).inspect(|dvc| {
-            let type_id = dvc.processor_type_id();
+    /// Closes and removes a channel, returning whether it was active.
+    fn remove_by_channel_id(&mut self, id: DynamicChannelId) -> bool {
+        let Some(mut dvc) = self.active_channels.remove(&id) else {
+            return false;
+        };
+        let type_id = dvc.processor_type_id();
 
-            // Only matters for pre-registered channels
-            if let alloc::collections::btree_map::Entry::Occupied(entry) = self.type_id_to_channel_id.entry(type_id)
-                && entry.get() == &id
-            {
-                entry.remove();
+        // Only matters for pre-registered channels.
+        if self.type_id_to_channel_id.get(&type_id) == Some(&id) {
+            self.type_id_to_channel_id.remove(&type_id);
+        }
+
+        // A pre-registered channel gets its only processor back for the next Create Request
+        // under that name. Other listeners decide each open themselves, so theirs is dropped.
+        if let Some(entry) = self.listeners.get_mut(dvc.channel_name())
+            && entry.reopens
+            && entry.closed.is_none()
+        {
+            if let Some(id) = dvc.channel_id.take() {
+                dvc.channel_processor.close(id);
             }
-        })
+            dvc.complete_data = CompleteData::new();
+            entry.closed = Some(dvc);
+        }
+        true
     }
 
     #[inline]
@@ -741,6 +1109,25 @@ mod tests {
     impl DvcClientProcessor for TestDvc {}
 
     #[test]
+    fn factory_channel_is_recreated_and_found_by_type() {
+        let mut client = DrdynvcClient::new().with_dynamic_channel_factory("test", || TestDvc);
+        assert!(client.has_registered_dvc::<TestDvc>());
+        for channel_id in [3, 4] {
+            let dvc = client
+                .dynamic_channels
+                .try_create_channel(&"test".to_owned(), channel_id)
+                .expect("factory creates a processor each time");
+            dvc.start(channel_id).unwrap();
+            assert_eq!(
+                client.get_dvc::<TestDvc>().map(|dvc| dvc.channel_id()),
+                Some(channel_id)
+            );
+            client.close_channel(channel_id);
+        }
+        assert!(client.has_registered_dvc::<TestDvc>());
+    }
+
+    #[test]
     fn consumed_typed_listener_is_not_registered() {
         let mut channels = DynamicChannelSet::new();
         channels.register_once(TestDvc);
@@ -754,7 +1141,7 @@ mod tests {
         client
             .dynamic_channels
             .active_channels
-            .insert(channel_id, DynamicVirtualChannel::from_boxed(Box::new(TestDvc)));
+            .insert(channel_id, DynamicVirtualChannel::from_boxed(Box::new(TestDvc), None));
     }
 
     #[test]

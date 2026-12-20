@@ -10,17 +10,37 @@ use num_traits::FromPrimitive as _;
 use crate::codecs::rfx::FrameAcknowledgePdu;
 use crate::input::InputEventPdu;
 use crate::mcs::SendDataIndicationCtx;
+use crate::pointer::PointerUpdateData;
 use crate::rdp::capability_sets::{ClientConfirmActive, ServerDemandActive};
 use crate::rdp::client_info;
 use crate::rdp::finalization_messages::{ControlPdu, FontPdu, MonitorLayoutPdu, SynchronizePdu};
 use crate::rdp::multitransport::MultitransportRequestPdu;
 use crate::rdp::refresh_rectangle::RefreshRectanglePdu;
 use crate::rdp::server_error_info::ServerSetErrorInfoPdu;
+use crate::rdp::server_redirection::{
+    EnhancedSecurityServerRedirectionBody, ServerRedirectionPdu, decode_server_redirection,
+};
 use crate::rdp::session_info::SaveSessionInfoPdu;
 use crate::rdp::suppress_output::SuppressOutputPdu;
+use crate::slow_path;
 
 pub const BASIC_SECURITY_HEADER_SIZE: usize = 4;
 pub const SHARE_DATA_HEADER_COMPRESSION_MASK: u8 = 0xF;
+/// Under-declared `totalLength` sent by VirtualBox's VRDP server on slow-path pointer shape updates.
+///
+/// Counts the "Share Control Header (TS_SHARECONTROLHEADER)" ([MS-RDPBCGR] 2.2.8.1.1.1.1) plus
+/// `shareId`, the "Share Data Header (TS_SHAREDATAHEADER)" ([MS-RDPBCGR] 2.2.8.1.1.1.2), the
+/// 4-byte "Slow-Path Pointer Update (TS_POINTER_PDU)" ([MS-RDPBCGR] 2.2.9.1.1.4) prefix, and the
+/// leading 2-byte `xorBpp` field of "New Pointer Update (TS_POINTERATTRIBUTE)" ([MS-RDPBCGR]
+/// 2.2.9.1.1.4.5), omitting the encapsulated "Color Pointer Update (TS_COLORPOINTERATTRIBUTE)"
+/// ([MS-RDPBCGR] 2.2.9.1.1.4.4).
+///
+/// [MS-RDPBCGR]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/
+pub const VRDP_POINTER_DECLARED_LENGTH: usize = ShareControlHeader::FIXED_PART_SIZE
+    + ShareDataHeader::FIXED_PART_SIZE
+    + 2 /* messageType */
+    + 2 /* pad2Octets */
+    + 2 /* xorBpp */;
 const SHARE_CONTROL_HEADER_MASK: u16 = 0xF;
 const SHARE_CONTROL_HEADER_SIZE: usize = 2 * 3 + 4;
 /// On-the-wire Share Control Header per MS-RDPBCGR 2.2.8.1.1.1.1: totalLength,
@@ -211,9 +231,16 @@ pub enum IoChannelPdu {
     ///
     /// Received when the server wants the client to establish a sideband UDP transport.
     MultitransportRequest(MultitransportRequestPdu),
+    /// Server Redirection PDU, in either its Enhanced Security or Standard Security variant (MS-RDPBCGR 2.2.13).
+    ServerRedirection(Box<ServerRedirectionPdu>),
 }
 
 /// Decodes a PDU received on the RDP IO channel from the user data of a Send Data Indication.
+///
+/// INVARIANT: [`ShareDataPdu::Pointer`] captures all remaining bytes of `ctx.user_data`, so
+/// returning `Ok(IoChannelPdu::Data(_))` for a [`ShareDataPdu::Pointer`] whose Share Control
+/// `totalLength` is smaller than `ctx.user_data.len()` guarantees that the entire `ctx.user_data`
+/// slice is a single validated slow-path pointer shape update rather than concatenated PDUs.
 pub fn decode_io_channel(ctx: SendDataIndicationCtx<'_>) -> DecodeResult<IoChannelPdu> {
     // Multitransport PDUs use BasicSecurityHeader (flags:u16, flagsHi:u16) instead
     // of the ShareControlHeader (totalLength:u16, pduType:u16, ...) used by all
@@ -235,10 +262,14 @@ pub fn decode_io_channel(ctx: SendDataIndicationCtx<'_>) -> DecodeResult<IoChann
         }
     }
 
-    let ctx = decode_share_control(ctx)?;
+    if let Some(redirection) = decode_server_redirection(ctx.user_data)? {
+        return Ok(IoChannelPdu::ServerRedirection(redirection));
+    }
 
+    let ctx = decode_share_control(ctx)?;
     match ctx.pdu {
         ShareControlPdu::ServerDeactivateAll(deactivate_all) => Ok(IoChannelPdu::DeactivateAll(deactivate_all)),
+        ShareControlPdu::ServerRedirect(redirection) => Ok(IoChannelPdu::ServerRedirection(redirection)),
         ShareControlPdu::Data(share_data_header) => {
             let share_data_ctx = ShareDataCtx {
                 initiator_id: ctx.initiator_id,
@@ -272,20 +303,35 @@ impl ShareControlHeader {
     const NAME: &'static str = "ShareControlHeader";
 
     const FIXED_PART_SIZE: usize = SHARE_CONTROL_HEADER_SIZE;
+
+    /// Whether a `shareId` field follows the header.
+    ///
+    /// The Enhanced Security Server Redirection PDU (MS-RDPBCGR 2.2.13.3.1) has none.
+    fn has_share_id(&self) -> bool {
+        !matches!(self.share_control_pdu, ShareControlPdu::ServerRedirect(_))
+    }
 }
 
 impl Encode for ShareControlHeader {
     fn encode(&self, dst: &mut WriteCursor<'_>) -> EncodeResult<()> {
         ensure_size!(in: dst, size: self.size());
 
-        let pdu_type_with_version = PROTOCOL_VERSION | self.share_control_pdu.share_header_type().as_u16();
+        if self.pdu_source != 0 && self.share_control_pdu.requires_zero_pdu_source() {
+            return Err(invalid_field_err!(
+                "pduSource",
+                "must be zero for Auto-Reconnect Status and Status Info PDUs"
+            ));
+        }
 
-        dst.write_u16(cast_length!(
-            "len",
-            self.share_control_pdu.size() + SHARE_CONTROL_HEADER_SIZE, in: dst)?);
+        let pdu_version = if self.has_share_id() { PROTOCOL_VERSION } else { 0 };
+        let pdu_type_with_version = pdu_version | self.share_control_pdu.share_header_type().as_u16();
+
+        dst.write_u16(cast_length!("len", self.size(), in: dst)?);
         dst.write_u16(pdu_type_with_version);
         dst.write_u16(self.pdu_source);
-        dst.write_u32(self.share_id);
+        if self.has_share_id() {
+            dst.write_u32(self.share_id);
+        }
 
         self.share_control_pdu.encode(dst)
     }
@@ -295,7 +341,12 @@ impl Encode for ShareControlHeader {
     }
 
     fn size(&self) -> usize {
-        Self::FIXED_PART_SIZE + self.share_control_pdu.size()
+        let share_id_size = if self.has_share_id() {
+            4 /* shareId */
+        } else {
+            0
+        };
+        SHARE_CONTROL_HEADER_WIRE_SIZE + share_id_size + self.share_control_pdu.size()
     }
 }
 
@@ -308,14 +359,24 @@ impl<'de> Decode<'de> for ShareControlHeader {
         let total_length = usize::from(src.read_u16());
         let pdu_type_with_version = src.read_u16();
         let pdu_source = src.read_u16();
-        let share_id = if src.len() >= 4 { src.read_u32() } else { 0 };
 
         let pdu_type = ShareControlPduType::from_u16(pdu_type_with_version & SHARE_CONTROL_HEADER_MASK)
             .ok_or_else(|| invalid_field_err!("pdu_type", "invalid pdu type", in: src))?;
         let pdu_version = pdu_type_with_version & !SHARE_CONTROL_HEADER_MASK;
-        if pdu_version != PROTOCOL_VERSION {
+        // The Enhanced Security Server Redirection PDU sets PDUVersion to zero and carries no shareId
+        // (MS-RDPBCGR 2.2.13.3.1).
+        // FreeRDP-based servers such as gnome-remote-desktop set it to the usual version instead.
+        let is_redirection = pdu_type == ShareControlPduType::ServerRedirect;
+        let is_valid_version = pdu_version == PROTOCOL_VERSION || (is_redirection && pdu_version == 0);
+        if !is_valid_version {
             return Err(invalid_field_err!("pdu_version", "invalid PDU version", in: src));
         }
+
+        let share_id = if !is_redirection && src.len() >= 4 {
+            src.read_u32()
+        } else {
+            0
+        };
 
         let share_pdu = ShareControlPdu::from_type(src, pdu_type)?;
         let header = Self {
@@ -352,19 +413,46 @@ impl<'de> Decode<'de> for ShareControlHeader {
                     })
                 );
 
-            if total_length > header_length {
+            // VirtualBox's VRDP declares only the 24-byte pointer header on a complete slow-path
+            // pointer shape update and omits the attribute body from `totalLength`.
+            // Accept that exact declaration only when the complete pointer shape decodes cleanly.
+            let is_vrdp_pointer_pdu = total_length == VRDP_POINTER_DECLARED_LENGTH
+                && matches!(
+                    &header.share_control_pdu,
+                    ShareControlPdu::Data(ShareDataHeader {
+                        share_data_pdu: ShareDataPdu::Pointer(data),
+                        ..
+                    }) if decodes_as_complete_pointer_shape(data)
+                );
+
+            if header_length < total_length {
                 // Over-declared: some Windows versions append padding past the inner unit.
                 // Unchanged, and still bounded by `ensure_size!`.
                 let padding = total_length - header_length;
                 ensure_size!(in: src, size: padding);
                 read_padding!(src, padding);
-            } else if total_length < header_length && !is_header_length_font_map && !is_zero_length_empty_output_pdu {
+            } else if total_length < header_length
+                && !is_header_length_font_map
+                && !is_vrdp_pointer_pdu
+                && !is_zero_length_empty_output_pdu
+            {
                 return Err(not_enough_bytes_err!(total_length, header_length));
             }
         }
 
         Ok(header)
     }
+}
+
+fn decodes_as_complete_pointer_shape(data: &[u8]) -> bool {
+    let mut pointer_src = ReadCursor::new(data);
+    // "Color Pointer Update (TS_COLORPOINTERATTRIBUTE)" ([MS-RDPBCGR] 2.2.9.1.1.4.4,
+    // encapsulated by `colorPtrAttr` in 2.2.9.1.1.4.5) ends with an optional 1-byte `pad` field
+    // ("An optional 8-bit, unsigned integer. Padding. Values in this field MUST be ignored.").
+    matches!(
+        slow_path::decode_slow_path_pointer(&mut pointer_src),
+        Ok(PointerUpdateData::Color(_) | PointerUpdateData::New(_))
+    ) && pointer_src.len() <= 1
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -374,10 +462,23 @@ pub enum ShareControlPdu {
     ClientConfirmActive(ClientConfirmActive),
     Data(ShareDataHeader),
     ServerDeactivateAll(ServerDeactivateAll),
+    /// Enhanced Security Server Redirection PDU (MS-RDPBCGR 2.2.13.3.1).
+    ServerRedirect(Box<ServerRedirectionPdu>),
 }
 
 impl ShareControlPdu {
     const NAME: &'static str = "ShareControlPdu";
+
+    /// Whether the Share Control Header carrying this PDU MUST have a zero `pduSource`.
+    fn requires_zero_pdu_source(&self) -> bool {
+        matches!(
+            self,
+            ShareControlPdu::Data(ShareDataHeader {
+                share_data_pdu: ShareDataPdu::ArcStatusPdu(_) | ShareDataPdu::StatusInfoPdu(_),
+                ..
+            })
+        )
+    }
 
     pub fn as_short_name(&self) -> &str {
         match self {
@@ -385,6 +486,7 @@ impl ShareControlPdu {
             ShareControlPdu::ClientConfirmActive(_) => "Client Confirm Active PDU",
             ShareControlPdu::Data(_) => "Data PDU",
             ShareControlPdu::ServerDeactivateAll(_) => "Server Deactivate All PDU",
+            ShareControlPdu::ServerRedirect(_) => "Enhanced Security Server Redirection PDU",
         }
     }
 
@@ -394,6 +496,7 @@ impl ShareControlPdu {
             ShareControlPdu::ClientConfirmActive(_) => ShareControlPduType::ConfirmActivePdu,
             ShareControlPdu::Data(_) => ShareControlPduType::DataPdu,
             ShareControlPdu::ServerDeactivateAll(_) => ShareControlPduType::DeactivateAllPdu,
+            ShareControlPdu::ServerRedirect(_) => ShareControlPduType::ServerRedirect,
         }
     }
 
@@ -409,7 +512,9 @@ impl ShareControlPdu {
             ShareControlPduType::DeactivateAllPdu => {
                 Ok(ShareControlPdu::ServerDeactivateAll(ServerDeactivateAll::decode(src)?))
             }
-            _ => Err(invalid_field_err!("share_type", "unexpected share control PDU type", in: src)),
+            ShareControlPduType::ServerRedirect => Ok(ShareControlPdu::ServerRedirect(Box::new(
+                EnhancedSecurityServerRedirectionBody::decode(src)?,
+            ))),
         }
     }
 }
@@ -421,6 +526,9 @@ impl Encode for ShareControlPdu {
             ShareControlPdu::ClientConfirmActive(pdu) => pdu.encode(dst),
             ShareControlPdu::Data(share_data_header) => share_data_header.encode(dst),
             ShareControlPdu::ServerDeactivateAll(deactivate_all) => deactivate_all.encode(dst),
+            ShareControlPdu::ServerRedirect(redirection) => {
+                EnhancedSecurityServerRedirectionBody::encode(redirection, dst)
+            }
         }
     }
 
@@ -434,6 +542,7 @@ impl Encode for ShareControlPdu {
             ShareControlPdu::ClientConfirmActive(pdu) => pdu.size(),
             ShareControlPdu::Data(share_data_header) => share_data_header.size(),
             ShareControlPdu::ServerDeactivateAll(deactivate_all) => deactivate_all.size(),
+            ShareControlPdu::ServerRedirect(redirection) => EnhancedSecurityServerRedirectionBody::size(redirection),
         }
     }
 }
@@ -550,7 +659,19 @@ pub enum ShareDataPdu {
     OffscreenCacheErrorPdu(Vec<u8>),
     DrawNineGridErrorPdu(Vec<u8>),
     DrawGdiPusErrorPdu(Vec<u8>),
+    /// [2.2.4.1.1] Auto-Reconnect Status PDU Data (TS_AUTORECONNECT_STATUS_PDU)
+    ///
+    /// The Share Control Header carrying it MUST have a zero `pduSource`, so `ShareControlHeader`
+    /// refuses to encode it with any other.
+    ///
+    /// [2.2.4.1.1]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/f96bf29c-bdcc-4ff1-9a37-b1d225a32c7a
     ArcStatusPdu(Vec<u8>),
+    /// [2.2.5.2] Server Status Info PDU
+    ///
+    /// The Share Control Header carrying it MUST have a zero `pduSource`, so `ShareControlHeader`
+    /// refuses to encode it with any other.
+    ///
+    /// [2.2.5.2]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/21cda270-0923-4302-898a-1b89f4c4904d
     StatusInfoPdu(Vec<u8>),
     /// A compressed Share Data PDU body that must be decompressed before decoding.
     Compressed {
@@ -693,8 +814,23 @@ impl Encode for ShareDataPdu {
             ShareDataPdu::ShutdownRequest | ShareDataPdu::ShutdownDenied => Ok(()),
             ShareDataPdu::SuppressOutput(pdu) => pdu.encode(dst),
             ShareDataPdu::RefreshRectangle(pdu) => pdu.encode(dst),
+            ShareDataPdu::Update(buffer)
+            | ShareDataPdu::Pointer(buffer)
+            | ShareDataPdu::PlaySound(buffer)
+            | ShareDataPdu::SetKeyboardIndicators(buffer)
+            | ShareDataPdu::BitmapCachePersistentList(buffer)
+            | ShareDataPdu::BitmapCacheErrorPdu(buffer)
+            | ShareDataPdu::SetKeyboardImeStatus(buffer)
+            | ShareDataPdu::OffscreenCacheErrorPdu(buffer)
+            | ShareDataPdu::DrawNineGridErrorPdu(buffer)
+            | ShareDataPdu::DrawGdiPusErrorPdu(buffer)
+            | ShareDataPdu::ArcStatusPdu(buffer)
+            | ShareDataPdu::StatusInfoPdu(buffer) => {
+                ensure_size!(in: dst, size: buffer.len());
+                dst.write_slice(buffer);
+                Ok(())
+            }
             ShareDataPdu::Compressed { .. } => Err(other_err!("Encoding compressed Share Data PDU is not implemented")),
-            _ => Err(other_err!("Encoding not implemented")),
         }
     }
 
@@ -744,7 +880,9 @@ bitflags! {
         const IGNORE_SEQNO = 0x0020;
         const INFO_PKT = 0x0040;
         const LICENSE_PKT = 0x0080;
-        const LICENSE_ENCRYPT_CS = 0x0100;
+        // MS-RDPBCGR 2.2.8.1.1.2.1 assigns both directions 0x0200, not 0x0100.
+        // The server advertises CS in licensing PDUs and the client advertises SC in Security Exchange.
+        const LICENSE_ENCRYPT_CS = 0x0200;
         const LICENSE_ENCRYPT_SC = 0x0200;
         const REDIRECTION_PKT = 0x0400;
         const SECURE_CHECKSUM = 0x0800;
@@ -983,19 +1121,15 @@ mod tests {
         ));
     }
 
-    /// The under-declaration carve-out must not extend past the Server Font Map case.
-    ///
-    /// A `ShutdownDenied` PDU is header-only, so 18 bytes were read; declaring 17 is neither
-    /// self-consistent with the wire nor the VRDP Font Map, and MS-RDPBCGR 3.2.5.2 asks for it
-    /// to be rejected. Guards the exact example raised in review — "a header-only PDU declared
-    /// with 1–17 bytes" — which an earlier revision of this check accepted.
+    // A `ShutdownDenied` PDU is header-only, so 18 bytes were read.
+    // Declaring 17 is neither self-consistent with the wire nor a tolerated VRDP PDU.
+    // oracle: spec MS-RDPBCGR §3.2.5.2
     #[test]
     fn reject_under_declared_non_output_data_pdu() {
         let mut encoded = zero_length_empty_data_pdu(0x25);
         encoded[0] = 17;
 
-        let error = decode::<ShareControlHeader>(&encoded)
-            .expect_err("an under-declared length is only tolerated for a Server Font Map");
+        let error = decode::<ShareControlHeader>(&encoded).expect_err("under-declared ShutdownDenied is invalid");
 
         assert!(matches!(
             error.kind(),

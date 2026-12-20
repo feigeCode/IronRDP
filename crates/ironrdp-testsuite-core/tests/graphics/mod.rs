@@ -1,6 +1,13 @@
+mod alpha;
+mod bit_reader;
 mod clearcodec;
 mod color_conversion;
 mod dwt;
+mod dwt_extrapolate;
 mod image_processing;
+mod progressive;
+mod progressive_upgrade;
+mod rdp6;
+mod rfx;
 mod rle;
 mod rlgr;

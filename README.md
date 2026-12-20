@@ -158,7 +158,10 @@ They are under _Computer Configuration → Administrative Templates → Windows 
 - [Teleport] for remote desktop web access
 - [Lamco RDP Server], a Wayland-native RDP server for Linux desktop sharing
 - [MacRDP], a native RDP server for macOS
+- [ClawTank], an open-source RDP server for macOS with H.264 graphics, virtual displays and an MCP server for agents
 - [`qemu-rdp`][qemu-rdp], an RDP server for QEMU displays
+- [wayshare], a Hyprland desktop sharing server for RDP clients and the macOS Screen Sharing app
+- [Termalin], an SSH client with a built-in RDP client in its desktop apps and in the browser
 - A growing set of community projects building RDP servers and clients on the crate suite
 
 ## Rust version (MSRV)
@@ -175,7 +178,7 @@ Run `cargo xtask --help` for the command list and `cargo xtask bootstrap` to ins
 Run `cargo xtask ci` before opening a pull request; it covers everything CI runs except FFI and .NET checks, which have separate `cargo xtask ffi` commands.
 
 Workspace builds use the native prerequisites listed under [Install with Cargo].
-The web client also needs Node.js >= 24 LTS, and the FFI bindings need the .NET SDK.
+The web client also needs Node.js >= 24 LTS, and the FFI bindings need the .NET 10 SDK.
 
 ## AI-assisted development
 
@@ -203,7 +206,10 @@ Licensed under either [MIT] or [Apache-2.0] at your option.
 [Teleport]: https://goteleport.com/
 [Lamco RDP Server]: https://lamco.ai/products/lamco-rdp-server/
 [MacRDP]: https://github.com/clintcan/macrdp
+[ClawTank]: https://github.com/HMAKT99/ClawTank
 [qemu-rdp]: https://gitlab.com/marcandre.lureau/qemu-display
+[wayshare]: https://github.com/wesleygrimes/wayshare
+[Termalin]: https://termal.in/rdp-client/
 [Debian stable-backports]: https://packages.debian.org/search?suite=all&arch=any&searchon=names&keywords=rust
 [Fedora stable]: https://packages.fedoraproject.org/pkgs/rust/rust/
 [architecture policy]: ./ARCHITECTURE.md#msrv-policy

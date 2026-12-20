@@ -1,8 +1,9 @@
 "use strict";
 
 const Ajv = require("ajv");
-const { APIConnectionError, APIConnectionTimeoutError } = require("openai");
+const { APIConnectionError, APIConnectionTimeoutError, APIError } = require("openai");
 
+const { requestControls } = require("./config");
 const { ActionError, fail } = require("./errors");
 const {
   DEFAULT_OUTPUT_REPAIRS, DEFAULT_REQUEST_RETRIES, DEFAULT_STAGE_TIMEOUT_MS,
@@ -84,6 +85,10 @@ class AgentFailure extends Error {
 function providerFailure(error) {
   const status = Number(error?.status);
   if (status === 401) return failure("provider credential rejected", "provider-credential");
+  // OpenRouter reserves credit for active requests until their costs settle.
+  if (status === 402 && error.error?.metadata?.reason === "in_flight_budget_exhausted") {
+    return failure("provider rate limit reached", "provider-rate-limit", true);
+  }
   if (status === 402) return failure("provider quota exhausted", "provider-quota");
   if (status === 403) return failure("provider access forbidden", "provider-access");
   if (status === 408) return failure("provider request timed out", "provider-timeout", true);
@@ -99,6 +104,12 @@ function providerFailure(error) {
     return failure("provider service unavailable", "provider-service", true);
   }
   if (status >= 400 && status <= 499) return failure("provider rejected the request", "provider-request");
+  // The SDK raises a status-less APIError for an error event inside an accepted stream; the
+  // provider already accepted the request, so only an explicit quota code makes it permanent.
+  if (error?.constructor === APIError && error.status === undefined) {
+    if (knownQuotaError(error)) return failure("provider quota exhausted", "provider-quota");
+    return failure("provider stream reported an error", "provider-response", true);
+  }
   if (error instanceof ResponseBodyIdleError) {
     return failure("provider stream made no progress before the idle limit", "provider-timeout", true);
   }
@@ -469,6 +480,7 @@ async function runAgent({
       config.stream_idle_timeout_ms ?? DEFAULT_STREAM_IDLE_TIMEOUT_MS,
     output_format: config.output_format || "json_object",
   };
+  const controls = requestControls(config, client.baseURL);
   const validateOutput = compileOutputValidator(schema, normalizer);
   const state = {
     providerCalls: 0,
@@ -660,21 +672,17 @@ async function runAgent({
     const request = {
       model: config.model,
       messages,
-      reasoning_effort: "high",
+      ...controls,
       stream: true,
       stream_options: { include_usage: true },
     };
     if (allowTools) {
       request.tools = TOOLS;
       request.tool_choice = "auto";
-      request.parallel_tool_calls = false;
+      // Strict routing excludes endpoints that do not advertise this optional preference.
+      if (controls.provider === undefined) request.parallel_tool_calls = false;
     } else if (schema.type === "object") {
-      // Strict schema output is a per-model, per-schema provider capability, not a property of the
-      // OpenAI-compatible protocol: the endpoint this action is configured against documents it in
-      // `components.schemas.ResponseFormat` of https://helmcode.com/openapi.json, which as of this
-      // writing claims it only for `qwen3.6` and `gemma4`, and says nothing about the models the
-      // review pipeline configures. Selecting it is therefore left to configuration, and a schema
-      // must also be expressible in the provider's strict subset before a profile turns it on.
+      // Enable strict output only for models that support the configured schema.
       request.response_format = config.output_format === "json_schema"
         ? {
           type: "json_schema",
@@ -694,26 +702,26 @@ async function runAgent({
           maxRetries: 0,
           signal: stage.controller.signal,
           timeout: stage.remaining(),
-          fetchOptions: responseBodyMonitorFetchOptions(monitor),
+          fetchOptions: {
+            ...responseBodyMonitorFetchOptions(monitor),
+            ...(controls.provider === undefined ? {} : { redirect: "error" }),
+          },
         }), state);
         const response = await consumeCompletionStream(stream, stage, state, metrics);
         if (monitor.failure) throw monitor.failure;
         metrics?.recordCompletion(requestMetrics, response);
         return response;
       } catch (rawError) {
-        const error = monitor.failure || rawError;
+        const caught = monitor.failure || rawError;
         metrics?.finishActiveAttempt();
         stage.check(state);
+        const error = caught instanceof SyntaxError
+          ? malformedStream(state, metrics, "sse-json-invalid", { cause: caught })
+          : caught;
         const outcome = error instanceof AgentFailure
           ? { retryable: error.retryable }
           : providerFailure(error);
         if (!outcome.retryable || attempt === config.max_request_retries) {
-          if (error instanceof SyntaxError) {
-            metrics?.recordStreamStructuralViolation("sse-json-invalid");
-            throw new AgentFailure("provider stream was malformed", {
-              cause: error, category: "provider-response", state,
-            });
-          }
           throw withState(error, state);
         }
         const retryDelay = retryAfterMilliseconds(error?.headers) ??
@@ -747,12 +755,13 @@ async function consumeCompletionStream(stream, stage, state, metrics) {
     });
   }
   const content = [];
+  const reasoningContent = [];
   const reasoning = [];
+  const reasoningDetails = [];
   const toolCalls = new Map();
   let contentBytes = 0;
   let modelDataBytes = 0;
   let finishReason = null;
-  let usage;
   let sawChoice = false;
   let sawIndexedToolCall = false;
   let sawIndexlessToolCall = false;
@@ -767,21 +776,20 @@ async function consumeCompletionStream(stream, stage, state, metrics) {
         break;
       }
       const chunk = next.value;
-      if (chunk === null || typeof chunk !== "object" || Array.isArray(chunk) ||
-          !Array.isArray(chunk.choices)) {
+      if (chunk === null || typeof chunk !== "object" || Array.isArray(chunk)) {
         throw malformedStream(state, metrics, "chunk-invalid");
       }
-      if (chunk.usage !== null && typeof chunk.usage === "object" &&
-          !Array.isArray(chunk.usage)) {
-        usage = chunk.usage;
-      }
+      metrics?.observeStreamMetadata(chunk);
+      if (!Array.isArray(chunk.choices)) throw malformedStream(state, metrics, "chunk-invalid");
+      const hasUsage = chunk.usage !== null && typeof chunk.usage === "object" && !Array.isArray(chunk.usage);
       if (finishReason !== null && chunk.choices.length === 0) {
         // OpenAI conventionally appends usage in an otherwise empty final chunk.
         continue;
       }
       for (const choice of chunk.choices) {
         if (finishReason !== null) {
-          const postFinishShape = classifyPostFinishChoice(chunk.choices, choice, finishReason);
+          const postFinishShape = classifyPostFinishChoice(chunk.choices, choice, finishReason, hasUsage);
+          if (postFinishShape === "usage") continue;
           if (postFinishShape === undefined) {
             metrics?.recordIgnoredPostFinishEmptyDeltaChoice(
               choice.finish_reason === finishReason,
@@ -789,7 +797,7 @@ async function consumeCompletionStream(stream, stage, state, metrics) {
             continue;
           }
           metrics?.recordPostFinishShape(postFinishShape);
-          throw malformedStream(state, metrics, "post-finish");
+          throw malformedStream(state, metrics, "post-finish", { postFinishShape });
         }
         if (choice === null || typeof choice !== "object" || Array.isArray(choice)) {
           throw malformedStream(state, metrics, "choice-invalid");
@@ -818,7 +826,20 @@ async function consumeCompletionStream(stream, stage, state, metrics) {
           throw malformedStream(state, metrics, "role-invalid");
         }
         append(delta.content, content, true);
-        append(delta.reasoning_content, reasoning);
+        append(delta.reasoning_content, reasoningContent);
+        append(delta.reasoning, reasoning);
+        if (delta.reasoning_details != null) {
+          if (!Array.isArray(delta.reasoning_details)) {
+            throw malformedStream(state, metrics, "delta-value-invalid");
+          }
+          for (const detail of delta.reasoning_details) {
+            if (!detail || typeof detail !== "object" || Array.isArray(detail)) {
+              throw malformedStream(state, metrics, "delta-value-invalid");
+            }
+            countModelBytes(JSON.stringify(detail));
+            appendReasoningDetail(detail);
+          }
+        }
         if (delta.tool_calls !== undefined) {
           if (!Array.isArray(delta.tool_calls)) {
             throw malformedStream(state, metrics, "tool-calls-invalid");
@@ -905,17 +926,39 @@ async function consumeCompletionStream(stream, stage, state, metrics) {
   const message = {
     role: "assistant",
     content: content.length === 0 ? null : content.join(""),
-    ...(reasoning.length === 0 ? {} : { reasoning_content: reasoning.join("") }),
+    ...(reasoningContent.length === 0 ? {} : { reasoning_content: reasoningContent.join("") }),
+    ...(reasoning.length === 0 ? {} : { reasoning: reasoning.join("") }),
+    ...(reasoningDetails.length === 0 ? {} : { reasoning_details: reasoningDetails }),
     ...(calls.length === 0 ? {} : { tool_calls: calls }),
   };
   return {
     choices: [{ message, finish_reason: finishReason }],
-    ...(usage === undefined ? {} : { usage }),
   };
 
   function append(fragment, target, isContent = false) {
     const value = streamString(fragment, isContent);
     if (value !== undefined) target.push(value);
+  }
+
+  function appendReasoningDetail(detail) {
+    const last = reasoningDetails.at(-1);
+    const field = detail.type === "reasoning.text" ? "text"
+      : detail.type === "reasoning.summary" ? "summary" : undefined;
+    if (field && detail[field] != null && typeof detail[field] !== "string") {
+      throw malformedStream(state, metrics, "delta-value-invalid");
+    }
+    // A signature can arrive alone in the last delta. Never join across a
+    // signed boundary, different block identities, or opaque encrypted data.
+    if (field && last?.type === detail.type && !last.signature &&
+        ["id", "index", "format"].every((key) =>
+          last[key] == null || detail[key] == null || last[key] === detail[key])) {
+      if (detail[field] != null) last[field] = (last[field] ?? "") + detail[field];
+      for (const key of ["id", "index", "format", "signature"]) {
+        if (detail[key] != null) last[key] = detail[key];
+      }
+    } else {
+      reasoningDetails.push({ ...detail });
+    }
   }
 
   function appendToolCallFragment(call, fragment) {
@@ -939,6 +982,11 @@ async function consumeCompletionStream(stream, stage, state, metrics) {
   function streamString(fragment, isContent = false) {
     if (fragment === undefined || fragment === null) return;
     if (typeof fragment !== "string") throw malformedStream(state, metrics, "delta-value-invalid");
+    countModelBytes(fragment, isContent);
+    return fragment;
+  }
+
+  function countModelBytes(fragment, isContent = false) {
     const bytes = Buffer.byteLength(fragment, "utf8");
     modelDataBytes += bytes;
     if (!Number.isSafeInteger(modelDataBytes) ||
@@ -955,11 +1003,10 @@ async function consumeCompletionStream(stream, stage, state, metrics) {
         });
       }
     }
-    return fragment;
   }
 }
 
-function classifyPostFinishChoice(choices, choice, finishReason) {
+function classifyPostFinishChoice(choices, choice, finishReason, hasUsage) {
   if (choices.length !== 1) return "choice-count";
   if (choice === null || typeof choice !== "object" || Array.isArray(choice)) {
     return "choice-object";
@@ -982,17 +1029,42 @@ function classifyPostFinishChoice(choices, choice, finishReason) {
   if (prototype !== Object.prototype && prototype !== null) {
     return "delta-invalid";
   }
-  if (Object.hasOwn(delta, "content")) return "delta-content";
-  if (Object.hasOwn(delta, "reasoning_content")) return "delta-reasoning";
+  const hasContent = Object.hasOwn(delta, "content");
+  const hasReasoning = Object.hasOwn(delta, "reasoning_content");
+  if (hasContent && !emptyStreamText(delta.content)) return "delta-content";
+  if (hasReasoning && !emptyStreamText(delta.reasoning_content)) return "delta-reasoning";
   if (Object.hasOwn(delta, "tool_calls")) return "delta-tool-calls";
-  return Reflect.ownKeys(delta).length === 0 ? undefined : "delta-extension";
+  const keys = Reflect.ownKeys(delta);
+  // OpenRouter repeats the finish marker on its final accounting frame.
+  if (hasUsage && choice.finish_reason === finishReason && keys.length === 2 &&
+      hasContent && delta.content === "" && Object.hasOwn(delta, "role") && delta.role === "assistant") {
+    return "usage";
+  }
+  if (keys.some((key) => key !== "content" && key !== "reasoning_content")) {
+    return "delta-extension";
+  }
+  // Only empty text keys remain; they are still rejected but reported apart from carried text.
+  if (hasContent) return "delta-content-empty";
+  if (hasReasoning) return "delta-reasoning-empty";
+  return undefined;
+
+  function emptyStreamText(value) {
+    return value === undefined || value === null || value === "";
+  }
 }
 
-function malformedStream(state, metrics, violation = "stream-structure-invalid") {
+// A structurally malformed stream is a provider transport defect rather than invalid model output:
+// nothing from the attempt is committed, so the unchanged logical call is safe to resend.
+function malformedStream(state, metrics, violation = "stream-structure-invalid", {
+  cause, postFinishShape,
+} = {}) {
   metrics?.recordStreamStructuralViolation(violation);
-  return new AgentFailure("provider stream was malformed", {
-    category: "provider-response", state,
+  const error = new AgentFailure("provider stream was malformed", {
+    cause, category: "provider-response", retryable: true, state,
   });
+  error.streamStructuralViolation = violation;
+  if (postFinishShape !== undefined) error.postFinishShape = postFinishShape;
+  return error;
 }
 
 function retryBackoffMilliseconds(retryIndex) {
@@ -1015,6 +1087,8 @@ function firstMessage(response) {
     ...(message.reasoning_content === undefined
       ? {}
       : { reasoning_content: message.reasoning_content }),
+    ...(message.reasoning === undefined ? {} : { reasoning: message.reasoning }),
+    ...(message.reasoning_details === undefined ? {} : { reasoning_details: message.reasoning_details }),
     ...(message.tool_calls === undefined ? {} : { tool_calls: message.tool_calls }),
   };
 }

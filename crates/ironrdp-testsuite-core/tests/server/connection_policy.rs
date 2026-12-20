@@ -11,7 +11,7 @@ use core::time::Duration;
 use std::sync::Arc;
 
 use ironrdp_server::{
-    ConnectionHandler, ConnectionPolicy, DesktopSize, DisplayUpdate, RdpServer, RdpServerDisplay,
+    ConnectionHandler, ConnectionPolicy, DesktopSize, DisplayContext, DisplayUpdate, RdpServer, RdpServerDisplay,
     RdpServerDisplayUpdates, RdpServerSecurity, ServerEvent, ServerResult,
 };
 use tokio::io::AsyncReadExt as _;
@@ -154,7 +154,7 @@ impl RdpServerDisplay for StubDisplay {
         DesktopSize { width: 64, height: 64 }
     }
 
-    async fn updates(&mut self) -> ServerResult<Box<dyn RdpServerDisplayUpdates>> {
+    async fn updates(&mut self, _ctx: DisplayContext) -> ServerResult<Box<dyn RdpServerDisplayUpdates>> {
         Ok(Box::new(StubUpdates))
     }
 }
@@ -185,7 +185,10 @@ impl ResolvesServerCert for NoCert {
 }
 
 fn tls_acceptor() -> TlsAcceptor {
-    let config = tokio_rustls::rustls::ServerConfig::builder()
+    let provider = Arc::new(tokio_rustls::rustls::crypto::aws_lc_rs::default_provider());
+    let config = tokio_rustls::rustls::ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .expect("default protocol versions")
         .with_no_client_auth()
         .with_cert_resolver(Arc::new(NoCert));
     TlsAcceptor::from(Arc::new(config))

@@ -28,7 +28,7 @@ use tokio::sync::{Notify, mpsc};
 use tokio::task::JoinHandle;
 use tracing::{debug, info, trace, warn};
 
-use crate::driver::Driver;
+use crate::driver::{DatagramIo, Driver};
 use crate::error::{
     DriverError, DriverErrorExt as _, DriverErrorKind, UdpTransportError, UdpTransportErrorExt as _,
     UdpTransportErrorKind,
@@ -48,7 +48,9 @@ use crate::tunnel::{read_tunnel_pdu, tunnel_data_loop, write_tunnel_pdu};
 /// (request_id + security_cookie).
 #[derive(Clone)]
 pub struct UdpTransportConfig {
-    /// Server address (same IP as the TCP connection, same or different port).
+    /// Resolved peer address for direct UDP connections.
+    ///
+    /// ICE establishment uses the peer address from its nominated candidate pair instead.
     pub server_addr: SocketAddr,
     /// TLS server name for SNI.
     pub server_name: String,
@@ -173,15 +175,15 @@ pub struct UdpAcceptConfig {
 /// timers, still answering keep-alives, for the life of the process. Wrapping
 /// the handle makes each `?` clean up on the way out instead of relying on
 /// every path remembering to.
-struct AbortOnDrop<T>(Option<JoinHandle<T>>);
+pub(crate) struct AbortOnDrop<T>(Option<JoinHandle<T>>);
 
 impl<T> AbortOnDrop<T> {
-    fn new(handle: JoinHandle<T>) -> Self {
+    pub(crate) fn new(handle: JoinHandle<T>) -> Self {
         Self(Some(handle))
     }
 
     /// Take the handle back so it can be awaited instead of aborted.
-    fn take(&mut self) -> Option<JoinHandle<T>> {
+    pub(crate) fn take(&mut self) -> Option<JoinHandle<T>> {
         self.0.take()
     }
 
@@ -246,6 +248,10 @@ impl From<Vec<u8>> for TunnelMessage {
 pub struct UdpTransportSender(mpsc::Sender<TunnelMessage>);
 
 impl UdpTransportSender {
+    pub(crate) fn from_channel(sender: mpsc::Sender<TunnelMessage>) -> Self {
+        Self(sender)
+    }
+
     /// Send a higher-layer data frame through the tunnel.
     ///
     /// Identical validation and error semantics to [`UdpTransport::send`],
@@ -301,6 +307,16 @@ impl UdpTransportSender {
 /// background tasks; this handle communicates via channels.
 ///
 /// Drop this handle to initiate shutdown of the background tasks.
+///
+/// # Lifecycle
+///
+/// The TLS bytes run over RDP-UDP, driven by a task of this transport, or over a byte stream that has a driver of its
+/// own, for a transport made from a [`StreamTunnel`](crate::stream_tunnel::StreamTunnel).
+/// Both end the same way for the caller:
+///
+/// - [`is_alive`](Self::is_alive) is true while the tunnel can still deliver data;
+/// - [`shutdown`](Self::shutdown) sends the data already passed to `send`, discards data received but not yet read,
+///   and returns once every task of the transport ended.
 pub struct UdpTransport {
     /// Receives higher-layer data (DVC frames) from the tunnel.
     data_rx: mpsc::Receiver<TunnelMessage>,
@@ -313,14 +329,29 @@ pub struct UdpTransport {
     /// driver (via `write_waker`) and the read pump (via `read_waker`).
     shared: Arc<Mutex<SharedIo>>,
 
-    /// Handle to the UDP driver task (RDPEUDP2 I/O loop).
-    driver_handle: AbortOnDrop<Result<(), DriverError>>,
+    /// What carries the TLS bytes.
+    carrier: Carrier,
 
     /// Handle to the data pump task (TLS read → RDPEMT decode → channel).
     pump_handle: AbortOnDrop<Result<(), UdpTransportError>>,
 
     /// Handle to the write pump task (channel → RDPEMT encode → TLS write).
     write_pump_handle: AbortOnDrop<Result<(), UdpTransportError>>,
+
+    #[cfg(feature = "ice")]
+    pub(crate) ice_agent: Option<crate::ice::IceAgentGuard>,
+}
+
+/// What carries the TLS bytes of a [`UdpTransport`].
+enum Carrier {
+    /// RDP-UDP, run by the transport's driver task (RDPEUDP2 I/O loop).
+    ///
+    /// Closing the shared I/O bridge ends the driver and gives the read pump its end of stream.
+    Udp(AbortOnDrop<Result<(), DriverError>>),
+    /// A byte stream with a driver of its own.
+    ///
+    /// Closing the shared I/O bridge does not reach the stream, so the read pump has no end of stream to wait for.
+    Stream,
 }
 
 impl UdpTransport {
@@ -405,7 +436,14 @@ impl UdpTransport {
 
         // Wait for the pump task (should now get EOF and exit)
         if let Some(pump) = self.pump_handle.take() {
+            // Over a stream, the read pump would wait for the peer forever. What it would still read has nowhere to go:
+            // the receiving channel was dropped above, as over RDP-UDP.
+            if matches!(self.carrier, Carrier::Stream) {
+                pump.abort();
+            }
             match pump.await {
+                // The read pump of a tunnel over a stream was stopped above; its result carries nothing to report.
+                Err(join_error) if join_error.is_cancelled() => {}
                 Ok(Ok(())) => {}
                 Ok(Err(e)) => return Err(e),
                 Err(_join_err) => return Err(UdpTransportError::driver_panic("shutdown")),
@@ -422,7 +460,10 @@ impl UdpTransport {
         }
 
         // Abort the driver (it may still be running the select! loop)
-        let Some(driver) = self.driver_handle.take() else {
+        let Carrier::Udp(driver) = &mut self.carrier else {
+            return Ok(());
+        };
+        let Some(driver) = driver.take() else {
             return Ok(());
         };
 
@@ -436,12 +477,20 @@ impl UdpTransport {
             Ok(()) => debug!("UDP transport shut down"),
             Err(error) => debug!(%error, "UDP transport shut down with a driver error"),
         }
+        #[cfg(feature = "ice")]
+        if let Some(ice_agent) = self.ice_agent.take() {
+            ice_agent.close().await;
+        }
         result
     }
 
-    /// Whether the driver task is still running.
+    /// Whether the tunnel can still deliver data: over RDP-UDP, whether the driver task runs; over a byte stream, whose
+    /// driver this transport does not hold, whether the read pump runs.
     pub fn is_alive(&self) -> bool {
-        !self.driver_handle.is_finished()
+        match &self.carrier {
+            Carrier::Udp(driver) => !driver.is_finished(),
+            Carrier::Stream => !self.pump_handle.is_finished(),
+        }
     }
 
     /// Create a `UdpTransport` from raw channels, without background tasks.
@@ -454,17 +503,46 @@ impl UdpTransport {
             data_rx,
             data_tx,
             shared: Arc::new(Mutex::new(SharedIo::new())),
-            driver_handle: AbortOnDrop::new(tokio::spawn(async { Ok(()) })),
+            carrier: Carrier::Udp(AbortOnDrop::new(tokio::spawn(async { Ok(()) }))),
             pump_handle: AbortOnDrop::new(tokio::spawn(async { Ok(()) })),
             write_pump_handle: AbortOnDrop::new(tokio::spawn(async { Ok(()) })),
+            #[cfg(feature = "ice")]
+            ice_agent: None,
+        }
+    }
+}
+
+impl From<crate::stream_tunnel::StreamTunnel> for UdpTransport {
+    /// Drives a tunnel over a byte stream through the same interface as one over RDP-UDP.
+    ///
+    /// The stream under the tunnel has its own driver, so the transport has no RDP-UDP driver: it is alive while its
+    /// read pump runs, and [`shutdown`](Self::shutdown) stops the read pump instead of waiting for the stream to end
+    /// (see [Lifecycle](Self#lifecycle)).
+    fn from(tunnel: crate::stream_tunnel::StreamTunnel) -> Self {
+        let (data_rx, data_tx, pump_handle, write_pump_handle) = tunnel.into_parts();
+        Self {
+            data_rx,
+            data_tx,
+            shared: Arc::new(Mutex::new(SharedIo::new())),
+            carrier: Carrier::Stream,
+            pump_handle,
+            write_pump_handle,
+            #[cfg(feature = "ice")]
+            ice_agent: None,
         }
     }
 }
 
 impl core::fmt::Debug for UdpTransport {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.debug_struct("UdpTransport")
-            .field("driver_alive", &!self.driver_handle.is_finished())
+        let mut debug = f.debug_struct("UdpTransport");
+        match &self.carrier {
+            Carrier::Udp(driver) => debug
+                .field("carrier", &"udp")
+                .field("driver_alive", &!driver.is_finished()),
+            Carrier::Stream => debug.field("carrier", &"stream"),
+        };
+        debug
             .field("pump_alive", &!self.pump_handle.is_finished())
             .field("write_pump_alive", &!self.write_pump_handle.is_finished())
             .finish()
@@ -506,7 +584,7 @@ fn driver_exit_during_handshake(
 /// socket binding, RDPEUDP2 handshake, TLS negotiation, or RDPEMT tunnel
 /// rejection.
 pub async fn connect_udp(config: UdpTransportConfig) -> Result<UdpTransport, UdpTransportError> {
-    // Phase 1: Bind UDP socket and connect to server.
+    // Bind a fresh socket for callers that do not need to gather candidates first.
     // The bind address's family must match server_addr's: an IPv4 socket cannot
     // connect() to an IPv6 destination. Mirrors the TCP listener's family match
     // in ironrdp-server/src/server.rs (RdpServer::run).
@@ -514,20 +592,54 @@ pub async fn connect_udp(config: UdpTransportConfig) -> Result<UdpTransport, Udp
         SocketAddr::V4(_) => SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0),
         SocketAddr::V6(_) => SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0),
     };
-    debug!(peer = %config.server_addr, "Connecting UDP transport");
-
     let socket = UdpSocket::bind(bind_addr).await.map_err(|error| {
         debug!(%error, %bind_addr, "Failed to bind UDP socket");
         UdpTransportError::socket("connect udp", error)
     })?;
+
+    connect_udp_with_socket(config, socket).await
+}
+
+/// Establishes a UDP transport using a caller-bound socket.
+///
+/// Use this after an optional STUN probe on the same socket to preserve its local port for the RDPEUDP2 attempt.
+/// The caller selects the peer address (including any address received through its own candidate-signaling mechanism); this function does not perform ICE checks or TURN allocation.
+/// The socket's address family must match `config.server_addr`.
+///
+/// # Errors
+///
+/// Returns `UdpTransportError` if connecting the socket, the RDPEUDP2 handshake, TLS negotiation, or RDPEMT tunnel negotiation fails.
+pub async fn connect_udp_with_socket(
+    config: UdpTransportConfig,
+    socket: UdpSocket,
+) -> Result<UdpTransport, UdpTransportError> {
+    let bind_addr = socket
+        .local_addr()
+        .map_err(|error| UdpTransportError::socket("connect udp", error))?;
+    if bind_addr.is_ipv4() != config.server_addr.is_ipv4() {
+        let error = std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "UDP socket address family does not match the peer address",
+        );
+        return Err(UdpTransportError::socket("connect udp", error));
+    }
+
+    debug!(peer = %config.server_addr, "Connecting UDP transport");
     socket.connect(config.server_addr).await.map_err(|error| {
         debug!(%error, peer = %config.server_addr, "Failed to connect UDP socket");
         UdpTransportError::socket("connect udp", error)
     })?;
 
+    connect_udp_with_datagram_io(config, socket).await
+}
+
+pub(crate) async fn connect_udp_with_datagram_io<S: DatagramIo>(
+    config: UdpTransportConfig,
+    socket: S,
+) -> Result<UdpTransport, UdpTransportError> {
     debug!(
         peer = %config.server_addr,
-        local_addr = ?socket.local_addr().ok(),
+        local_addr = ?socket.local_addr(),
         "UDP socket bound, starting RDPEUDP2 handshake"
     );
 
@@ -619,10 +731,11 @@ pub async fn connect_udp(config: UdpTransportConfig) -> Result<UdpTransport, Udp
     // Phase 5: Set up data channels and spawn the read pump
     let (incoming_tx, incoming_rx) = mpsc::channel::<TunnelMessage>(64);
     let (outgoing_tx, mut outgoing_rx) = mpsc::channel::<TunnelMessage>(64);
+    let reply_tx = outgoing_tx.clone();
 
     // Read pump: TLS → RDPEMT decode → channel
     let pump_handle = AbortOnDrop::new(tokio::spawn(async move {
-        tunnel_data_loop(&mut tls_read, &mut tunnel, &incoming_tx).await
+        tunnel_data_loop(&mut tls_read, &mut tunnel, &incoming_tx, &reply_tx).await
     }));
 
     // Write pump: channel → RDPEMT encode → TLS
@@ -636,14 +749,16 @@ pub async fn connect_udp(config: UdpTransportConfig) -> Result<UdpTransport, Udp
         data_rx: incoming_rx,
         data_tx: outgoing_tx,
         shared,
-        driver_handle,
+        carrier: Carrier::Udp(driver_handle),
         pump_handle,
         write_pump_handle,
+        #[cfg(feature = "ice")]
+        ice_agent: None,
     })
 }
 
 /// Establish the RDPEMT tunnel using already-split TLS read/write halves.
-async fn establish_tunnel_split<R, W>(
+pub(crate) async fn establish_tunnel_split<R, W>(
     reader: &mut R,
     writer: &mut W,
     config: TunnelConfig,
@@ -739,9 +854,46 @@ async fn accept_udp_inner(socket: UdpSocket, config: UdpAcceptConfig) -> Result<
         UdpTransportError::socket("accept udp inner", error)
     })?;
 
+    accept_udp_after_initial_datagram(socket, config, recv_buf[..n].to_vec(), client_addr).await
+}
+
+#[cfg(feature = "ice")]
+pub(crate) async fn accept_udp_with_datagram_io<S: DatagramIo>(
+    socket: S,
+    config: UdpAcceptConfig,
+) -> Result<UdpTransport, UdpTransportError> {
+    let client_addr = socket.peer_addr().ok_or_else(|| {
+        UdpTransportError::socket(
+            "accept udp with datagram I/O",
+            std::io::Error::new(
+                std::io::ErrorKind::NotConnected,
+                "datagram transport has no selected peer",
+            ),
+        )
+    })?;
+    let mut recv_buf = vec![0u8; 9000];
+    let n = socket.recv(&mut recv_buf).await.map_err(|error| {
+        debug!(%error, peer = %client_addr, "Failed to receive the initial datagram");
+        UdpTransportError::socket("accept udp with datagram I/O", error)
+    })?;
+
+    accept_udp_after_initial_datagram(socket, config, recv_buf[..n].to_vec(), client_addr).await
+}
+
+async fn accept_udp_after_initial_datagram<S: DatagramIo>(
+    socket: S,
+    config: UdpAcceptConfig,
+    initial_datagram: Vec<u8>,
+    client_addr: SocketAddr,
+) -> Result<UdpTransport, UdpTransportError> {
     // Phase 2: Decode the V1 SYN datagram and create a server-side connection
-    let syn_datagram: V1Datagram = ironrdp_core::decode(&recv_buf[..n]).map_err(|error| {
-        warn!(%error, peer = %client_addr, len = n, "Failed to decode initial SYN datagram");
+    let syn_datagram: V1Datagram = ironrdp_core::decode(&initial_datagram).map_err(|error| {
+        warn!(
+            %error,
+            peer = %client_addr,
+            len = initial_datagram.len(),
+            "Failed to decode initial SYN datagram"
+        );
         UdpTransportError::handshake(
             "accept UDP",
             DriverError::rdpeudp(
@@ -811,9 +963,10 @@ async fn accept_udp_inner(socket: UdpSocket, config: UdpAcceptConfig) -> Result<
     // Phase 6: Set up data channels and spawn pumps (identical to client side)
     let (incoming_tx, incoming_rx) = mpsc::channel::<TunnelMessage>(64);
     let (outgoing_tx, mut outgoing_rx) = mpsc::channel::<TunnelMessage>(64);
+    let reply_tx = outgoing_tx.clone();
 
     let pump_handle = AbortOnDrop::new(tokio::spawn(async move {
-        tunnel_data_loop(&mut tls_read, &mut tunnel, &incoming_tx).await
+        tunnel_data_loop(&mut tls_read, &mut tunnel, &incoming_tx, &reply_tx).await
     }));
 
     // Write pump: channel → RDPEMT encode → TLS
@@ -827,9 +980,11 @@ async fn accept_udp_inner(socket: UdpSocket, config: UdpAcceptConfig) -> Result<
         data_rx: incoming_rx,
         data_tx: outgoing_tx,
         shared,
-        driver_handle,
+        carrier: Carrier::Udp(driver_handle),
         pump_handle,
         write_pump_handle,
+        #[cfg(feature = "ice")]
+        ice_agent: None,
     })
 }
 
@@ -837,7 +992,7 @@ async fn accept_udp_inner(socket: UdpSocket, config: UdpAcceptConfig) -> Result<
 ///
 /// Mirrors `establish_tunnel_split` but uses `RdpemtTunnel::server()`:
 /// reads the client's CreateRequest, validates it, sends CreateResponse.
-async fn establish_tunnel_server_split<R, W>(
+pub(crate) async fn establish_tunnel_server_split<R, W>(
     reader: &mut R,
     writer: &mut W,
     config: TunnelConfig,
@@ -887,7 +1042,7 @@ where
 /// Shared by both `connect_udp` and `accept_udp`. Returns the first failure
 /// encountered rather than only logging it, so `shutdown()` can surface it
 /// to the caller instead of the pump silently going quiet.
-async fn write_pump<W>(
+pub(crate) async fn write_pump<W>(
     tls_write: &mut W,
     outgoing_rx: &mut mpsc::Receiver<TunnelMessage>,
 ) -> Result<(), UdpTransportError>
@@ -934,6 +1089,28 @@ mod tests {
     use core::sync::atomic::{AtomicBool, Ordering};
 
     use super::*;
+
+    // oracle: mutant connect_udp_with_socket allows mismatched socket and peer address families
+    #[tokio::test]
+    async fn connect_with_socket_rejects_a_peer_with_another_address_family() {
+        let socket = UdpSocket::bind("127.0.0.1:0").await.expect("bind IPv4 socket");
+        let peer = "[::1]:3389".parse().expect("valid IPv6 socket address");
+        let config = UdpTransportConfig::new(
+            peer,
+            "localhost".into(),
+            TunnelConfig {
+                request_id: 1,
+                security_cookie: [0; 16],
+            },
+        );
+
+        let error = match connect_udp_with_socket(config, socket).await {
+            Err(error) => error,
+            Ok(_) => panic!("address family mismatch must fail before connecting"),
+        };
+
+        assert!(matches!(error.kind(), UdpTransportErrorKind::Socket(_)));
+    }
 
     /// Dropping the guard stops the task rather than detaching it.
     ///
@@ -997,14 +1174,16 @@ mod tests {
             data_rx: incoming_rx,
             data_tx: outgoing_tx,
             shared: Arc::new(Mutex::new(SharedIo::new())),
-            driver_handle: AbortOnDrop::new(tokio::spawn(async {
+            carrier: Carrier::Udp(AbortOnDrop::new(tokio::spawn(async {
                 loop {
                     DRIVER_RUNNING.store(true, Ordering::SeqCst);
                     tokio::time::sleep(Duration::from_millis(1)).await;
                 }
-            })),
+            }))),
             pump_handle: AbortOnDrop::new(tokio::spawn(async { Ok(()) })),
             write_pump_handle: AbortOnDrop::new(tokio::spawn(async { Ok(()) })),
+            #[cfg(feature = "ice")]
+            ice_agent: None,
         };
 
         tokio::time::sleep(Duration::from_millis(20)).await;

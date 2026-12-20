@@ -7,13 +7,13 @@ const MAX_SUBBAND_WIDTH: usize = 32;
 
 /// Loads 8 contiguous `i16` from `s[off..]` into a vector. The caller guarantees `off + 8 <= s.len()`.
 #[inline]
-fn vld(s: &[i16], off: usize) -> i16x8 {
+pub(crate) fn vld(s: &[i16], off: usize) -> i16x8 {
     i16x8::from_slice_unaligned(&s[off..][..8])
 }
 
 /// Stores a vector into `s[off..]`.
 #[inline]
-fn vst(s: &mut [i16], off: usize, v: i16x8) {
+pub(crate) fn vst(s: &mut [i16], off: usize, v: i16x8) {
     s[off..][..8].copy_from_slice(v.as_array_ref());
 }
 
@@ -25,7 +25,7 @@ fn ceil_avg(a: i16x8, b: i16x8) -> i16x8 {
 
 /// Floor average `(a + b) >> 1`, overflow-free (SWAR; arithmetic shift).
 #[inline]
-fn floor_avg(a: i16x8, b: i16x8) -> i16x8 {
+pub(crate) fn floor_avg(a: i16x8, b: i16x8) -> i16x8 {
     (a & b) + ((a ^ b) >> 1)
 }
 
@@ -58,12 +58,13 @@ fn dwt_vertical<const SUBBAND_WIDTH: usize>(buffer: &[i16], dwt: &mut [i16]) {
                         >> 1))
                     >> 1,
             );
+            // Use the ceiling average to match the MS-RDPRFX 3.1.8.2.4 inverse DWT lifting step.
             dwt[l_index] = i32_to_i16_possible_truncation(
                 i32::from(buffer[src_index])
                     + if n == 0 {
                         i32::from(dwt[h_index])
                     } else {
-                        (i32::from(dwt[h_index - total_width]) + i32::from(dwt[h_index])) >> 1
+                        (i32::from(dwt[h_index - total_width]) + i32::from(dwt[h_index]) + 1) >> 1
                     },
             );
         }
@@ -101,7 +102,7 @@ fn dwt_horizontal<const SUBBAND_WIDTH: usize>(mut buffer: &mut [i16], dwt: &[i16
                     + if n == 0 {
                         i32::from(hl[n])
                     } else {
-                        (i32::from(hl[n - 1]) + i32::from(hl[n])) >> 1
+                        (i32::from(hl[n - 1]) + i32::from(hl[n]) + 1) >> 1
                     },
             );
         }
@@ -122,7 +123,7 @@ fn dwt_horizontal<const SUBBAND_WIDTH: usize>(mut buffer: &mut [i16], dwt: &[i16
                     + if n == 0 {
                         i32::from(hh[n])
                     } else {
-                        (i32::from(hh[n - 1]) + i32::from(hh[n])) >> 1
+                        (i32::from(hh[n - 1]) + i32::from(hh[n]) + 1) >> 1
                     },
             );
         }

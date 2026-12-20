@@ -6,6 +6,86 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 
+## [[0.10.0](https://github.com/Devolutions/IronRDP/compare/ironrdp-cliprdr-v0.9.1...ironrdp-cliprdr-v0.10.0)] - 2026-12-18
+
+### <!-- 1 -->Features
+
+- Add `DVC_CHANNEL_NAME`, the `CLIPRDR_DVC` dynamic channel Windows App can carry the clipboard over ([#2731](https://github.com/Devolutions/IronRDP/issues/2731)) ([8eb753d4aa](https://github.com/Devolutions/IronRDP/commit/8eb753d4aa5e9fa9a8dbcca35707e92777788373))
+
+- `CliprdrBackend::max_message_size` lets the embedder bound the size of reassembled clipboard messages ([#2723](https://github.com/Devolutions/IronRDP/issues/2723)) ([237d0fa67a](https://github.com/Devolutions/IronRDP/commit/237d0fa67aa86c4e530d59115f3b03dd61d0804f))
+
+### <!-- 4 -->Bug Fixes
+
+- Ignore `clipDataId` in a File Contents Request when clipboard locking was not negotiated, so files pasted on xrdp servers no longer fail ([#2748](https://github.com/Devolutions/IronRDP/issues/2748)) ([a57cd84eee](https://github.com/Devolutions/IronRDP/commit/a57cd84eeed64e3e70eaba22fdbdb673cf102098))
+
+- Validate file names by their UTF-16 length, as `FileDescriptor::encode` counts them, so a name with emoji no longer passes validation and then fails to encode ([#2591](https://github.com/Devolutions/IronRDP/issues/2591)) ([7774e9a1d1](https://github.com/Devolutions/IronRDP/commit/7774e9a1d1c3d33b182a967811293358cb525c78))
+
+### <!-- 7 -->Build
+
+- [**breaking**] Update `ironrdp-svc` public dependency to 0.11
+
+- [**breaking**] Update `ironrdp-pdu` public dependency to 0.12
+
+
+
+## [[0.9.1](https://github.com/Devolutions/IronRDP/compare/ironrdp-cliprdr-v0.9.0...ironrdp-cliprdr-v0.9.1)] - 2026-12-11
+
+### <!-- 0 -->Security
+
+- Deliver at most the first 1024 formats of a remote Format List to the backend, stopping before the first name longer than 1024 UTF-16 code units or ANSI bytes; `FormatList::get_formats` still decodes the whole list ([#2346](https://github.com/Devolutions/IronRDP/issues/2346)) ([1720fa1958](https://github.com/Devolutions/IronRDP/commit/1720fa1958c91f5fe57a08f8a68dcc286a57f596))
+
+### <!-- 4 -->Bug Fixes
+
+- Keep an incoming locked file list until the peer unlocks it instead of expiring it after upload inactivity, evict the oldest lock past `MAX_LOCKED_FILE_LISTS` instead of refusing the new one, and fail a FileContentsRequest naming an unknown or released lock instead of reading the current clipboard ([#2267](https://github.com/Devolutions/IronRDP/issues/2267)) ([3f9a1149b3](https://github.com/Devolutions/IronRDP/commit/3f9a1149b3f4d5d288106d1f8c502b5f4215276b))
+
+- `Cliprdr::initiate_file_copy` keeps an outgoing lock a download is still using, so the download no longer fails; the lock is released once it has been quiet for 10 seconds and reported through `on_outgoing_locks_cleared` ([#2399](https://github.com/Devolutions/IronRDP/issues/2399)) ([6b32516dde](https://github.com/Devolutions/IronRDP/commit/6b32516dde360b2dadac74db8a7ab72d5b8ade2c))
+
+- Truncate short format names that do not fit their 32-byte field, as MS-RDPECLIP 2.2.3.1.1.1 requires, instead of failing to encode the Format List ([#2621](https://github.com/Devolutions/IronRDP/issues/2621)) ([a17d9355a8](https://github.com/Devolutions/IronRDP/commit/a17d9355a837bc0be5ab63d7f58e3035a70b867b))
+
+
+
+## [[0.9.0](https://github.com/Devolutions/IronRDP/compare/ironrdp-cliprdr-v0.8.0...ironrdp-cliprdr-v0.9.0)] - 2026-10-27
+
+### <!-- 7 -->Build
+
+- [**breaking**] Update `ironrdp-pdu` public dependency to 0.11
+
+- [**breaking**] Update `ironrdp-svc` public dependency to 0.10
+
+
+
+## [[0.8.0](https://github.com/Devolutions/IronRDP/compare/ironrdp-cliprdr-v0.7.0...ironrdp-cliprdr-v0.8.0)] - 2026-10-23
+
+### <!-- 1 -->Features
+
+- Add the `chunked_fetch` module, whose `ChunkedFetch` state machine fetches a whole remote file through a sequence of file contents requests ([#1742](https://github.com/Devolutions/IronRDP/issues/1742)) ([58bcbaf572](https://github.com/Devolutions/IronRDP/commit/58bcbaf572d1c75c40daec3921ec217a811c25a4))
+
+- Add the `loop_detector` module, whose `LoopDetector` lets a backend detect clipboard content echoed back between the local and remote clipboards ([#1739](https://github.com/Devolutions/IronRDP/issues/1739)) ([4556adcd98](https://github.com/Devolutions/IronRDP/commit/4556adcd985f491bddfef8099638141dce037ff3))
+
+- Add `Cliprdr::is_ready` to tell whether the clipboard channel finished its initialization ([#2179](https://github.com/Devolutions/IronRDP/issues/2179)) ([b9d1400033](https://github.com/Devolutions/IronRDP/commit/b9d140003323f3ae3cd22f91be556e58ed43322e))
+
+- Expose `MAX_LOCKED_FILE_LISTS` so backends keeping per-lock state can use the same bound ([#2179](https://github.com/Devolutions/IronRDP/issues/2179)) ([b9d1400033](https://github.com/Devolutions/IronRDP/commit/b9d140003323f3ae3cd22f91be556e58ed43322e))
+
+### <!-- 4 -->Bug Fixes
+
+- Notify the backend through `on_file_contents_response` with an error response when `Cliprdr::request_file_contents` rejects a request, so the caller waiting on that stream is not left hanging ([#1980](https://github.com/Devolutions/IronRDP/issues/1980)) ([124406d881](https://github.com/Devolutions/IronRDP/commit/124406d881af377cb339e8c131831f69e3cf7e45))
+
+- Match format data responses to requests in the order they were sent, so a second paste or a format list arriving before a response no longer misroutes it, for example parsing text as a file list; once 64 requests are unanswered, `Cliprdr::initiate_paste` fails locally with an error passed to `on_format_data_response` ([#2053](https://github.com/Devolutions/IronRDP/issues/2053)) ([cd5739d129](https://github.com/Devolutions/IronRDP/commit/cd5739d1299aefd22eb38b206cd73222b37bfff4))
+
+- Validate a file contents request carrying a `clipDataId` against the remote file list its lock covers, instead of the current remote file list ([#1981](https://github.com/Devolutions/IronRDP/issues/1981)) ([a765306172](https://github.com/Devolutions/IronRDP/commit/a7653061725cc28df01b155b8e3d104a511df163))
+
+### <!-- 7 -->Build
+
+- Raise the minimum supported Rust version to 1.94 ([#1495](https://github.com/Devolutions/IronRDP/issues/1495)) ([0aeea76e95](https://github.com/Devolutions/IronRDP/commit/0aeea76e95e6b6b590d65be353dd00596d50a895))
+
+- [**breaking**] Update `ironrdp-core` public dependency to 0.3
+
+- [**breaking**] Update `ironrdp-pdu` public dependency to 0.10
+
+- [**breaking**] Update `ironrdp-svc` public dependency to 0.9
+
+
+
 ## [[0.7.0](https://github.com/Devolutions/IronRDP/compare/ironrdp-cliprdr-v0.6.0...ironrdp-cliprdr-v0.7.0)] - 2026-07-10
 
 ### <!-- 1 -->Features

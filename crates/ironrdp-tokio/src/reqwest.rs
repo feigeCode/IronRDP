@@ -17,6 +17,17 @@ impl NetworkClient for ReqwestNetworkClient {
     async fn send(&mut self, network_request: &sspi::generator::NetworkRequest) -> ConnectorResult<Vec<u8>> {
         ReqwestNetworkClient::send_request(self, network_request).await
     }
+
+    /// Runs `f` on Tokio's blocking thread pool, which a current-thread runtime also provides.
+    async fn run_blocking<F, T>(&mut self, f: F) -> ConnectorResult<T>
+    where
+        F: FnOnce() -> T + Send + 'static,
+        T: Send + 'static,
+    {
+        tokio::task::spawn_blocking(f)
+            .await
+            .map_err(|e| custom_err!("blocking task", e))
+    }
 }
 
 impl ReqwestNetworkClient {
@@ -105,6 +116,13 @@ impl ReqwestNetworkClient {
     }
 
     async fn send_http(&mut self, url: &Url, data: &[u8]) -> ConnectorResult<Vec<u8>> {
+        #[cfg(feature = "reqwest-rustls-ring")]
+        #[expect(deprecated)]
+        {
+            // `rustls-no-provider` bundles no crypto provider. Install ring unless the process already set a default.
+            let _ = rustls::crypto::ring::default_provider().install_default();
+        }
+
         let client = self.client.get_or_insert_with(Client::new);
 
         let response = client

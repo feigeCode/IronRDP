@@ -2,7 +2,7 @@
 
 `.github/workflows/pr-automation.yml` classifies ready, open pull requests and calls `.github/workflows/review-pipeline.yml` for at most three automated reviews.
 Automatic review stops at `ai-reviewed/3` unless a maintainer uses force mode; classification keeps running.
-Manual `workflow_dispatch` requests and forced reviews require a successful GitHub Actions-owned `AI classification` check for the current head with valid machine state.
+Manual review requests, including forced reviews, require a successful GitHub Actions-owned `AI classification` check for the current head with valid machine state.
 They fail visibly before any reviewer starts when that prerequisite is missing, stale, or invalid; automatic CI and classification-complete races instead skip normally.
 The review gate and final writer both read every page of current exact-head `CI` runs and authorize only the latest run ID and attempt.
 The triggering `workflow_run` event is authoritative for its own generation, so a run listing that still lags behind it cannot hide a green run.
@@ -13,25 +13,116 @@ Model analysis fails closed when the reviewable pull request diff exceeds the ap
 The trusted `evidence-diff-attributes` policy represents reproducibly verified generated artifacts with binary-change markers.
 The automation posts guidance on the pull request instead of invoking a model with partial evidence.
 
+## Recovering from an automation failure
+
+If a PR has the `automation-failed` label, check the latest commit and the **Pull request automation** run summary.
+If the failure belongs to an older commit, follow the checks on the current head.
+If you lack write access, ask a maintainer for help on the PR and include the commit SHA and a link to the failed check or run.
+`@github-actions review-ready` requests human review after findings and cannot retry automation.
+
+With write access, check for an active run and let it finish before intervening.
+If publication failed or its outcome is unclear, compare the run logs with the reviews, checks and count labels on the current commit.
+If any part of the result was published, stop and repair the inconsistent state manually.
+A retry could duplicate a review or leave the count incorrect.
+
+- Use **Re-run failed jobs** on the original run only after confirming that the job failed before publishing any part of the result, for example while claiming ownership.
+  The same workflow run can continue its lease.
+- If automation recorded a failure and needs a fresh attempt, address the cause in the run summary first.
+  Open **Actions → Pull request automation → Run workflow**, select `master`, enter the PR number and leave `force` off.
+  - For a failed classification, leave `review` off.
+  - For a failed review, confirm that `AI classification` is valid and the latest `CI` run passed on the current commit, then enable `review`.
+
+Check the resulting classification or review on the current commit.
+A fresh run still respects the [review policy](#classification-and-review-policy) and [fork limits](#size-and-fork-limits).
+
+## Comparing review models locally
+
+[Benchmark profiles](pr-automation/benchmarks/profiles/README.md) describe the five complete configurations and the limits of their public evidence.
+R0 uses the ten model assignments from [#2818](https://github.com/Devolutions/IronRDP/pull/2818) at high effort.
+The [December 2026 comparison](pr-automation/benchmarks/results/2026-12-17/README.md) retains R0 because the lower observed costs came with additional high-severity misses.
+The comparison holds prompts, tools, routing, stage budgets and validation constant.
+The local runner reads the [versioned corpus](pr-automation/benchmarks/corpus-v1/README.md) and never publishes results on GitHub.
+
+Use a full checkout, Git, Bash, Node 24 and npm 11.17 or newer.
+Keep experiment files in a private directory outside the checkout on the same volume as the staged protocol files.
+They include source snapshots, model findings, generation identifiers and accounting records.
+Use a trusted checkout of `awakecoding/openspecs` at the exact commit supplied to `sources`.
+Run the following from the repository root with `trial`, `openspecs` and `sha` set in the shell.
+
+```sh
+npm ci --prefix .github/actions/openai-agent
+runner=.github/pr-automation/benchmark-review.js
+node "$runner" sources "$trial" "$openspecs" "$sha"
+node "$runner" freeze "$trial" "$trial/review-sources/windows-protocols"
+node "$runner" verify "$trial"
+```
+
+The frozen manifest binds the historical revisions, evidence, model settings, trusted runtime files, reference corpus and randomized schedule.
+Historical analysis uses recorded compatibility assessments for the public facade.
+It omits lifecycle and publication gates, historical comments and overlap candidates.
+Overlap accuracy is unscored.
+Each profile receives the same original diff and sanitized head.
+A PR's configurations run serially in seeded order, with up to eight PRs in flight and production specialist selection within each.
+
+Only `preflight`, `run` and `resume` need `OPENROUTER_API_KEY` from a private secret source.
+Each can incur charges.
+Keep the same account policy throughout the comparison.
+The classifier, reviewers and local benchmark share the [GLM 5.4 price reference][price-reference] and [recorded ceilings][price-ceilings].
+An ordinary endpoint price above $1.20 per million input tokens, $4 per million output tokens or $0 in flat request fees disqualifies the route.
+The action sends the ceilings and eligible route tags only to `https://openrouter.ai/api/v1` and rejects other connections for capped requests.
+Tests verify the outgoing requests.
+The client relies on OpenRouter to enforce the limits on fallback routes and cannot independently verify each billed rate.
+These limits do not cap total spending.
+A successful account preflight exercises tools, continuation, JSON and repair for each distinct model and effort.
+It cannot establish the provider's internal reasoning budget.
+
+[price-reference]: pr-automation/benchmarks/profiles/z-ai--glm-5.4.json
+[price-ceilings]: pr-automation/benchmarks/profiles/rosters-v2.json
+
+```sh
+node "$runner" preflight "$trial"
+node "$runner" run "$trial"
+node "$runner" report "$trial"
+```
+
+Use `node "$runner" resume "$trial"` after interruption.
+If a lock remains, verify that the recorded process stopped before removing the `running` file.
+The runner records a start before each invocation and preserves incomplete attempts as potentially billed.
+Only explicit retryable failures allow a fresh invocation, up to three total per stage.
+Completed outputs stay bound to their original case, profile and upstream inputs.
+A shared terminal route failure blocks further calls to that model.
+Keep previous attempt ledgers when revising an experiment.
+Use a separate directory for changed inputs and record earlier preflight spending in `prior-preflight.json` as an array of invocation records.
+
+Give independent evaluators `blind.json` and the frozen source evidence.
+Record judgments in `adjudication.json` using the [judgment format](pr-automation/benchmarks/profiles/README.md#adjudication-and-accounting).
+Validate new defects against the original change, version the issue inventory as `inventory.json` and rerun `report` to score all five configurations together.
+Review `report.md` alongside the local accounting details in `report.json`.
+The bug-enriched sample supports paired comparisons on these cases.
+It cannot establish typical defect prevalence, false alarms on clean PRs or effectiveness for reviewers that never ran.
+
 ## Review pipeline
 
-Classification and review use [Helmcode's OpenAI-compatible endpoint](https://api.helmcode.com/v1).
-The classifier and all reviewers use `glm5.3`.
+Classification and review use [OpenRouter's OpenAI-compatible endpoint](https://openrouter.ai/api/v1).
+OpenRouter enforces the provider allowlist assigned to the workflow key.
+The classifier, Rust style reviewer, and code compressor use `z-ai/glm-5.3-flash`.
+The skeptical reviewer uses `deepseek/deepseek-v4.1-flash` to examine the diff independently of the GLM reviewers.
+The general reviewer and remaining specialists use `z-ai/glm-5.3`.
 
 The pipeline performs these stages:
 
 1. Prepare a SHA-bound changed-file manifest, diff, pull request context, and read-only head tree.
-2. Classify risk, scope, legitimacy, overlap with another pull request, protocol relevance, and useful specialist reviewers.
+2. Classify risk, scope, legitimacy, overlap with another pull request, and protocol relevance.
 3. Apply workflow-controlled routing rules and persist the canonical review plan in the `AI classification` check.
-4. Run selected specialists as parallel matrix jobs, at most three at once.
-5. Validate each specialist result, then aggregate the results in the canonical order `protocol`, `skeptical`, `code-compressor`.
+4. Run selected specialists as parallel matrix jobs.
+5. Validate each specialist result, then aggregate the results in the canonical order `protocol`, `skeptical`, `intent-drift`, `intent-review`, `test`, `dependency`, `code-compressor`, `rust-style`.
 6. Run the general reviewer as an independent reviewer and verifier.
 7. Validate its candidate dispositions, findings, locations, and provenance.
 8. Report every stage outcome, failure reason, and metric back to the caller.
 9. Resolve validated state and publish through the serialized writer.
 
 `.github/workflows/review-pipeline.yml` is reusable and `workflow_call` is its only trigger.
-The caller owns the concurrency lane, reviewer selection, and publication.
+The caller owns reviewer selection and publication.
 The pipeline owns evidence, specialists, aggregation, the general review, and validation.
 
 `required-reviewers` names the specialists that must succeed, and the caller is authoritative.
@@ -42,12 +133,30 @@ A stage that cannot read the resolved list treats every selected reviewer as man
 Workflow routing selects the code-compressor for every eligible review.
 Protocol-related changes always require the protocol specialist.
 Medium- and high-risk changes always require the skeptical specialist.
+Deterministic analysis also selects these optional specialists from the pull request's file list and patches, mirroring the `code-review` skill:
+
+- `intent-drift` runs when a changed path is governed by an intent file on `master` or added by the pull request, following the `intent-files` placement rule.
+- `intent-review` runs when the pull request adds or modifies an `INTENT*.md` or `*.intent*.md` file.
+- `test` runs when a changed, non-removed Rust or C# file holds tests, as described below.
+- `dependency` runs when a `Cargo.toml`, `Cargo.lock`, `package.json`, `package-lock.json`, or `.csproj` file gains lines.
+- `rust-style` runs when a `.rs` file gains lines.
+
+A changed Rust or C# file that is not removed selects `test` when it is on a test path, or when its content at the pull request's merge base, which the patches are relative to, or at the pull request's head contains a test marker.
+A marker in the added lines decides without reading either revision; otherwise the merge base is read first, then the head, each fetched once into the trusted checkout and only scanned as text.
+Markers are matched over the whole text, so attributes may span lines: in Rust, `#[test]`, `#[<path>::test]`, `#[rstest]`, `#[case(`, `proptest!`, `expect![`, and `#[cfg(...)]` whose predicate names `test` other than as `not(test)`; in C#, `[Fact]`, `[Theory]`, `[Test]`, `[TestMethod]`, `[TestCase]`, and `[InlineData`.
+A `#[cfg(` predicate is scanned for at most 4 KiB, and one still open at that bound or at the end of the text counts as a marker, which keeps the scan linear.
+The rule is deliberately coarse: a production-only edit in a file that also holds tests selects `test`, because locating edits inside tests kept missing lexical forms.
+An unresolvable merge base, a head that cannot be fetched, or an unreadable file also selects `test`.
+A renamed file matches the governed-path, intent-file, test-path, and manifest rules under both its old and new paths.
+
+`contract-review` joins with the first `CONTRACT*.md`, as one agent configuration, one prompt, and one path rule.
+Each specialist loads its skill and the skills it invokes as methodology from the trusted workflow checkout, so a test fails when a configured file is missing.
 Model output cannot select parallelism.
-Three simultaneous reviewer requests is a provider allocation, not a reviewer cap: a larger selection runs in further batches.
 
 Specialists use one bounded candidate schema.
 Each candidate binds to the expected head SHA, a configured reviewer ID, a changed path, an optional added-line range, a severity, a question flag, and a unique finding ID.
 Protocol candidates also carry structured protocol references.
+The `protocol`, `skeptical`, and `code-compressor` specialists report at most 20 findings and the conditional specialists at most 10, so the maximum-shaped general review stays within the runtime's 1 MiB model message limit.
 Schema line and pull-request numbers stop at the signed 32-bit GitHub API integer maximum, while validators retain safe-integer checks.
 One specialist never receives another specialist's output.
 The validated aggregate of all selected specialists is bounded to 1 MiB, which accommodates every maximum schema-valid specialist result.
@@ -66,7 +175,8 @@ Every logical model call can make up to four retry HTTP attempts after its initi
 
 `.github/pr-automation/output-normalizer.js` is the trusted stage-specific canonicalizer.
 It projects unknown properties only at strict schema-object boundaries and normalizes only product-declared non-authoritative summary tails before local schema validation.
-The classifier uses its normalizer without a semantic validator.
+The classifier uses its normalizer without a semantic validator, and repairs schema-invalid output inside the same conversation at most twice.
+Every stage prompt states the character limit of each free-text field its schema bounds, because a model writes prose against the prompt and an over-long strict field fails the stage once repairs run out.
 Specialist and general stages normalize first, validate the local JSON Schema, then call `.github/pr-automation/agent-validator.js` with bounded metadata naming the stage, reviewer, expected SHA, and trusted context files.
 The validator reads the changed-file manifest, the protocol corpus, and the specialist aggregate itself, from paths only the trusted workflow can write.
 
@@ -118,6 +228,7 @@ Examples include:
 [protocol]
 [skeptical]
 [code-compressor]
+[rust-style]
 [protocol + skeptical]
 [general]
 ```
@@ -142,10 +253,13 @@ For validator checks, `previousCandidate` is the earliest canonical JSON-parsed 
 Validator-directed corrections may use only necessary bounded read-only evidence lookup, while invalid output remains terminal after its configured repair budget.
 One model turn is one logical model call.
 The action owns retry HTTP attempts for that logical call through the SDK's public completion API and honors valid `Retry-After` delays.
-Pre-header failures, status failures, and interrupted streams share one retry budget and discard partial response state before resending the unchanged history.
+Pre-header failures, status failures, interrupted streams, and structurally malformed streams share one retry budget and discard partial response state before resending the unchanged history.
 Known transient statuses retry, while known terminal statuses stop despite provider retry hints.
 Every request streams under a per-attempt raw-body and idle-progress budget plus one monotonic stage deadline that also covers backoff, tools, validation, and repair.
-The checked-in profiles request high reasoning effort and leave the provider token cap unset.
+Production configurations explicitly request high reasoning effort and leave the provider token cap unset.
+All ten use strict parameter routing with the [benchmark price ceilings](#comparing-review-models-locally).
+Capped requests omit the optional parallel tool call preference because strict routing can exclude otherwise eligible endpoints.
+The runtime validates the entire batch against its remaining tool budget and executes each call sequentially.
 The runtime assembles reasoning, content, usage, finish reason, and indexed tool-call fragments, and no tool executes until the complete batch passes preflight.
 Strict provider JSON Schema mode is opt-in only for a configured supported endpoint; local validation always remains enforced.
 It reports safe activity, deterministic logical-call and HTTP-attempt indices, request and tool-result byte counts, retry and repair counts, finish reason, available token usage with completeness state, bounded provider error codes, and machine-readable terminal or transient failure categories through one diagnostics output.
@@ -175,6 +289,9 @@ Final publication rechecks the current head before mutation.
 ## Protocol corpus
 
 The protocol specialist reads the Microsoft Open Specifications as inert data under `review-sources/windows-protocols`.
+The test specialist reads the same corpus to verify expected behavior tied to a specification, including when the test specialist is selected independently.
+If the corpus is unavailable, the test specialist can still review the tests and flag expectations it could not verify.
+The test specialist's workflow summary records the downloaded corpus commit or reports reduced coverage when the corpus is unavailable.
 The workflow fetches the latest `awakecoding/openspecs` master without credentials and copies only allowlisted regular Markdown files.
 It excludes skills, instruction files, symlinks, submodules, executables, and workflow metadata.
 
@@ -194,6 +311,8 @@ Risk labels express required maintainer scrutiny:
 | `risk/unknown` | No valid classification was available. |
 
 `cargo-semver-checks` incompatibility forces `risk/high`.
+The API check builds baseline and head rustdoc JSON with `cargo rustdoc --locked`,
+so both builds use their committed dependency versions before comparison.
 A model-suspected breaking change promotes `risk/low` to `risk/medium`.
 Path rules can add `scope/core`, `scope/web`, `scope/ffi`, and `scope/tooling`.
 The classifier controls `scope/cross-cutting`, `kind/technical-debt`, and documentation-only classification.
@@ -221,7 +340,7 @@ This handoff works after `/1`, `/2`, or `/3` without a model call or review-coun
 The command can be accepted while CI is pending or failing, but only green current exact-head CI and clear lifecycle gates select `needs-review`; failed CI still selects `needs-author-action`.
 Editing or deleting the source comment after acknowledgement does not revoke it; a new head or newer same-head authoritative review supersedes it.
 The separate app-owned exact-head `AI review-ready` check stores a bounded, versioned receipt binding head SHA, source comment ID, latest published bot review ID, and authoritative review check ID.
-Reconciliation validates the check's server-created timestamp, app, exact SHA, name, external ID, success, and receipt before prioritizing acknowledgement over findings.
+Reconciliation validates the check's server-assigned completion timestamp, app, exact SHA, name, external ID, success, and receipt before prioritizing acknowledgement over findings.
 Duplicate deliveries and further comments for the same review do not create competing checks; a newer findings review can replace the existing head-bound acknowledgement.
 After a third review, a newly classified head with green exact-head CI hands off to `needs-review` without a fourth review only when the latest published bot review matches a trusted `/3` receipt; legacy receipts never authorize this handoff.
 Contributor changes acknowledge findings; automation does not verify their resolution.
@@ -239,6 +358,7 @@ Forced reviews consume the next count when one is available and retain `ai-revie
 Automatic classification and review claim their existing canonical check run before provider work.
 The in-progress check contains only a versioned ownership marker with the kind, exact head SHA, workflow run ID, and run attempt.
 Admission reads all matching check history, accepts only the GitHub Actions app, and blocks while the marked owner is active.
+The workflow run owns the lease across attempts, so a rerun can continue the same lease while other runs stay blocked.
 Canonical success is absorbing for an exact head, so later automatic or forced neutral and failure states do not change its check, labels, comments, or review count.
 Classification admission, review admission, result publication, and lifecycle reconciliation serialize through one per-pull-request mutation boundary.
 Automatic review validates the live PR, exact head, CI generation, policy, authoritative classification, and review count before claiming, then validates those facts with active lease ownership after the claim and before provider work or publication.
@@ -274,14 +394,13 @@ Same-repository pull requests are also exempt.
 SHA-bound GitHub checks carry classification and review state between permission-isolated jobs.
 Workflow artifacts carry evidence and validated results between review-pipeline jobs.
 The final writer serializes its mutations per pull request and then reconciles actor labels from a fresh live snapshot.
+It retries GitHub 5xx responses up to three times with 1, 2, and 4 second delays for reads, updates, deletions, and label additions.
+It never retries creating a comment, review, check run, or dispatch, because GitHub may have applied the first request.
 Workflow-level cancellation retains the established event and label grouping.
 The final writer rechecks the current head, current review policy, authoritative classification, lease, review count, and, for successful non-forced review or handoff, the latest exact-head CI generation.
 Model-execution jobs have read-only or empty permissions.
 The run summary links the pull request the run resolved.
 
-Four static classifier lanes allow at most four classifier jobs to invoke Helmcode at once.
-Seven static caller-job lanes lock each reusable review pipeline from evidence through its result.
-Each pipeline allows at most three specialist requests at once, for at most 25 model requests across the classifier and reviewer lanes.
 The general reviewer starts only after all specialists finish.
 
 Inline comments target only validated added lines.
@@ -306,7 +425,7 @@ If GitHub rejects review creation on a closed unmerged pull request, the lease c
 
 ## Configuration and upgrades
 
-Every Helmcode job declares:
+Every OpenRouter job declares:
 
 ```yaml
 environment: llm-providers
@@ -315,19 +434,15 @@ environment: llm-providers
 Every model invocation receives its credential through:
 
 ```yaml
-api-key: ${{ secrets.HELMCODE_GLM_API_KEY }}
+api-key: ${{ secrets.OPENROUTER_API_KEY }}
 ```
 
-The environment must contain the secret named exactly `HELMCODE_GLM_API_KEY`.
+The environment must contain the secret named exactly `OPENROUTER_API_KEY`.
 Do not add a second provider secret or expose this key through prompts, files, outputs, logs, summaries, fixtures, diagnostics, or unrelated child processes.
 
 Agent configuration lives in `.github/pr-automation/agents` on the base branch.
 Configuration fixes model selection, prompts, schemas, methodologies, filesystem capabilities, and execution limits.
-Models cannot alter these values or the Helmcode endpoint.
-
-When Helmcode exposes GLM-5.3-Flash, consider trialing it for classification first.
-If GLM-5.3 reviewer costs become too high and the trial performs well, consider migrating the reviewers too.
-Keep classification in its own job so the static classifier lanes continue to bound Helmcode concurrency.
+Models cannot alter these values or the OpenRouter endpoint.
 
 ## Label setup
 

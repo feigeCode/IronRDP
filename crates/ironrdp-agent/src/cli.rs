@@ -21,12 +21,12 @@ use clap::{ArgGroup, Args, CommandFactory as _, Parser, Subcommand, ValueEnum};
 use ironrdp_cfg::{PropertySetExt as _, TargetAddr, TargetHost};
 use ironrdp_input::MouseButton;
 use ironrdp_propertyset::{PropertySet, Value};
-
 use ironrdp_rpc::ipc::{
     AgentError, KeyFilter, MAX_CLIPBOARD_HTML_BYTES, MAX_CLIPBOARD_IMAGE_BYTES, MAX_UNICODE_TEXT_CHARS,
     NowExecutionKind, NowExecutionRequest, NowStream, OperationEvent, OperationEventKind, OperationInfo,
     OperationState, Payload, PenContactRequest, PenFrameRequest, PropValue, RailEvent, RailEventKind,
-    RailExecuteRequest, Request, Response, TouchContactRequest, TouchFrameRequest,
+    RailExecuteRequest, RailWindowAction, RailWindowControlRequest, RailWindowInfo, RailWindowList, Request, Response,
+    TouchContactRequest, TouchFrameRequest,
 };
 use ironrdp_rpc::transport::{self, Endpoint};
 
@@ -79,8 +79,19 @@ enum Command {
     Cert(CertCommand),
     /// Disconnect the current RDP session, optionally checking the server first.
     Disconnect(DisconnectArgs),
+    /// Log the user off the remote session through the NOW agent, ending the session on the host.
+    Logoff(LogoffArgs),
     /// Report the current session status.
     Status,
+    /// Wait without polling for a frame newer than one already seen, then report the session status.
+    WaitFrame {
+        /// The `frame: N` number from a status read before the action being waited on, or 0 for the first frame.
+        #[arg(long)]
+        after_frame: u64,
+        /// Maximum wait time in milliseconds, capped at 60,000.
+        #[arg(long, default_value_t = 30_000)]
+        timeout_ms: u32,
+    },
     /// Query the live session properties.
     QueryProps(QueryPropsArgs),
     /// Print the RDP session's captured log lines (from the daemon's in-memory ring buffer).
@@ -267,6 +278,17 @@ enum SessionCommand {
     List,
     /// Disconnect the current RDP session without stopping the daemon.
     Disconnect(DisconnectArgs),
+    /// Log the user off the remote session through the NOW agent, ending the session on the host.
+    Logoff(LogoffArgs),
+    /// Report what the server sent about the session: its ID, the logon, the network and the monitors.
+    Info(SessionInfoArgs),
+}
+
+#[derive(Args, Debug)]
+struct SessionInfoArgs {
+    /// Output format for the session facts.
+    #[arg(long, value_enum, default_value_t = OutputFormat::Human)]
+    format: OutputFormat,
 }
 
 #[derive(Args, Debug)]
@@ -274,6 +296,13 @@ struct DisconnectArgs {
     /// Disconnect only if the current session belongs to this host[:port].
     #[arg(long)]
     server: Option<String>,
+}
+
+#[derive(Args, Debug)]
+struct LogoffArgs {
+    /// Seconds to wait for the host to end the session after the logoff request.
+    #[arg(long, default_value_t = 60, value_parser = clap::value_parser!(u64).range(1..=3600))]
+    timeout_secs: u64,
 }
 
 #[derive(Args, Debug)]
@@ -424,11 +453,51 @@ enum RailCommand {
         #[arg(long, default_value_t = 0)]
         flags: u16,
     },
+    /// List the RemoteApp windows the server announced.
+    Windows,
+    /// Ask the server to act on one announced RemoteApp window.
+    Window {
+        /// Window ID, decimal or `0x`-prefixed hexadecimal.
+        #[arg(value_parser = parse_u32)]
+        window_id: u32,
+        #[command(subcommand)]
+        action: RailWindowCommand,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+enum RailWindowCommand {
+    /// Bring the window to the foreground.
+    Activate,
+    /// Close the window (`SC_CLOSE`).
+    Close,
+    /// Minimize the window (`SC_MINIMIZE`).
+    Minimize,
+    /// Maximize the window (`SC_MAXIMIZE`).
+    Maximize,
+    /// Restore the window (`SC_RESTORE`).
+    Restore,
+    /// Move or resize the window to a rectangle in server desktop coordinates, right and bottom exclusive.
+    Move {
+        #[arg(long, allow_negative_numbers = true)]
+        left: i16,
+        #[arg(long, allow_negative_numbers = true)]
+        top: i16,
+        #[arg(long, allow_negative_numbers = true)]
+        right: i16,
+        #[arg(long, allow_negative_numbers = true)]
+        bottom: i16,
+    },
+    /// Send a raw `SC_*` system command value, decimal or `0x`-prefixed hexadecimal.
+    Command {
+        #[arg(value_parser = parse_scancode)]
+        command: u16,
+    },
 }
 
 #[derive(Args, Debug)]
 struct NowRunArgs {
-    /// Command line for the remote agent.
+    /// Remote file or URI to open, without command-line arguments.
     command: String,
     /// Optional remote working directory.
     #[arg(long)]
@@ -565,6 +634,10 @@ struct DaemonArgs {
     #[cfg(windows)]
     #[arg(long = "rdpdr-drive", value_name = "NAME=VOLUME_ROOT", value_parser = parse_rdpdr_drive)]
     rdpdr_drives: Vec<ironrdp_daemon::daemon::RdpdrDriveConfig>,
+    /// Existing absolute directory exposed as the download-only RDPDR device DL.
+    #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
+    #[arg(long, value_name = "DIRECTORY", value_parser = parse_rdpdr_download_dir)]
+    rdpdr_download_dir: Option<PathBuf>,
     /// Enable Windows WinSCard smartcard redirection for every connect (Windows only).
     ///
     /// Equivalent to preloading `ironrdp_smartcard:i:1`. Connect can still disable with
@@ -573,6 +646,13 @@ struct DaemonArgs {
     #[cfg(windows)]
     #[arg(long)]
     smartcard: bool,
+}
+
+#[derive(Clone, Copy, Debug, ValueEnum)]
+enum RemoteGuardArg {
+    Negotiate,
+    Ntlm,
+    Kerberos,
 }
 
 #[derive(Args, Debug)]
@@ -599,6 +679,15 @@ struct ConnectArgs {
     /// RDP account domain. Overrides the .rdp file.
     #[arg(short, long)]
     domain: Option<String>,
+    /// Require experimental Remote Credential Guard; restricts credential redirection to one
+    /// package with `kerberos` or `ntlm`, and defaults to `negotiate` (both, target picks).
+    #[arg(long, value_enum, num_args = 0..=1, default_missing_value = "negotiate")]
+    remote_guard: Option<RemoteGuardArg>,
+    /// Require Restricted Admin Mode: authenticate with CredSSP but delegate no credentials, so
+    /// the remote session runs as the target computer's network identity. Fails if the server
+    /// does not support it.
+    #[arg(long, conflicts_with = "remote_guard")]
+    restricted_admin: bool,
     /// Tracing filter directive applied to this session's log capture (e.g.
     /// `ironrdp_connector=trace`), layered on top of the default `debug` level. Use it to raise
     /// verbosity up-front when troubleshooting a connection.
@@ -626,11 +715,34 @@ struct ConnectArgs {
     #[cfg(windows)]
     #[arg(long, requires = "vmconnect")]
     vmconnect_current_user: bool,
+    /// Connect over a Hyper-V socket to this service ID inside the VM that `--server` names by its
+    /// VM ID, like `mstsc /v:{VMId} /hvsocketserviceid:{ServiceId}` does for WSLg.
+    /// Uses standard RDP security; credentials are optional.
+    #[cfg(windows)]
+    #[arg(long, value_name = "GUID", conflicts_with_all = ["sandbox_id", "sandbox_pipe", "vmconnect"])]
+    hvsocket_service_id: Option<String>,
+    /// Object directory of WSLg's shared memory sections, such as `WSL\{VMId}\wslg`, like
+    /// `msrdc /wslgsharedmemorypath:`. RemoteApp windows are then presented from shared memory.
+    #[cfg(windows)]
+    #[arg(long, value_name = "DIRECTORY")]
+    wslg_shared_memory_path: Option<String>,
+    /// Load the dynamic virtual channel plugin registered as NAME under
+    /// `Software\Microsoft\Terminal Server Client\Default\OptionalAddIns` (current user first, then the
+    /// machine), like `mstsc /plugin:NAME`. Repeatable. WSLg's start-menu plugin is `WSLDVC_PACKAGE`.
+    #[cfg(windows)]
+    #[arg(long = "plugin", value_name = "NAME")]
+    plugins: Vec<String>,
     /// Never prompt to accept an untrusted server certificate. Without it, an interactive terminal
     /// waits for the connection outcome and, like mstsc, offers to accept a certificate that failed
     /// validation once or permanently.
     #[arg(long)]
     no_prompt: bool,
+    /// Stay until the session ends, the way an RDP client window does: exit with success when the
+    /// session ends gracefully and with an error when it fails. When the daemon already has an
+    /// active session to the same server and port, wait on that session instead of refusing to connect, so
+    /// a supervisor that restarts this command does not lose a live session.
+    #[arg(long)]
+    wait: bool,
     /// Require a running daemon instead of starting the default one automatically.
     #[arg(long, conflicts_with = "auto_start")]
     no_auto_start: bool,
@@ -845,6 +957,14 @@ fn parse_scancode(input: &str) -> Result<u16, core::num::ParseIntError> {
     }
 }
 
+fn parse_u32(input: &str) -> Result<u32, core::num::ParseIntError> {
+    if let Some(hex) = input.strip_prefix("0x").or_else(|| input.strip_prefix("0X")) {
+        u32::from_str_radix(hex, 16)
+    } else {
+        input.parse()
+    }
+}
+
 fn parse_unicode_text(input: &str) -> Result<String, String> {
     let char_count = input.chars().count();
     if char_count == 0 {
@@ -1039,6 +1159,7 @@ pub async fn run(cli: Cli) -> anyhow::Result<()> {
                 | Command::DaemonChild { .. }
                 | Command::GwForward(_)
                 | Command::Cert(_)
+                | Command::Connect(_)
         )
     {
         ensure_activex_backend(&endpoint).await?;
@@ -1069,12 +1190,19 @@ pub async fn run(cli: Cli) -> anyhow::Result<()> {
             };
         }
         Command::Session(command) => {
-            if cli.backend != Backend::Daemon {
+            if cli.backend != Backend::Daemon && !matches!(&command, SessionCommand::Info(_)) {
                 anyhow::bail!("session commands require --backend daemon");
             }
             return match command {
                 SessionCommand::List => list_sessions(&endpoint).await,
                 SessionCommand::Disconnect(args) => disconnect_session(&endpoint, args, cli.backend).await,
+                SessionCommand::Logoff(args) => logoff_session(&endpoint, args).await,
+                SessionCommand::Info(args) => {
+                    let format = args.format;
+                    session_info(&endpoint, args)
+                        .await
+                        .map_err(|error| exit_on_daemon_error(error, format))
+                }
             };
         }
         Command::DaemonChild { bootstrap } => {
@@ -1116,16 +1244,9 @@ pub async fn run(cli: Cli) -> anyhow::Result<()> {
         }
         Command::Now(args) => {
             let format = args.format;
-            let exit_code = match run_now(&endpoint, args).await {
-                Ok(exit_code) => exit_code,
-                Err(error) => {
-                    if let Some(error) = error.downcast_ref::<DaemonRequestError>() {
-                        print_request_error(&error.0, format)?;
-                        std::process::exit(1);
-                    }
-                    return Err(error);
-                }
-            };
+            let exit_code = run_now(&endpoint, args)
+                .await
+                .map_err(|error| exit_on_daemon_error(error, format))?;
             if let Some(exit_code) = exit_code {
                 if exit_code != 0 {
                     std::process::exit(remote_exit_status(exit_code));
@@ -1135,14 +1256,9 @@ pub async fn run(cli: Cli) -> anyhow::Result<()> {
         }
         Command::Rail(args) => {
             let format = args.format;
-            if let Err(error) = run_rail(&endpoint, args).await {
-                if let Some(error) = error.downcast_ref::<DaemonRequestError>() {
-                    print_request_error(&error.0, format)?;
-                    std::process::exit(1);
-                }
-                return Err(error);
-            }
-            return Ok(());
+            return run_rail(&endpoint, args)
+                .await
+                .map_err(|error| exit_on_daemon_error(error, format));
         }
         Command::Connect(args) => {
             use std::io::IsTerminal as _;
@@ -1154,14 +1270,35 @@ pub async fn run(cli: Cli) -> anyhow::Result<()> {
                 anyhow::bail!("--auto-start requires --backend daemon");
             }
             let should_start = should_auto_start(cli.backend, explicit_endpoint, args.no_auto_start, args.auto_start);
-            let interactive = !args.no_prompt
+            let wait = args.wait;
+            if wait && cli.backend != Backend::Daemon {
+                anyhow::bail!("--wait requires --backend daemon");
+            }
+            let interactive = !wait
+                && !args.no_prompt
                 && cli.backend == Backend::Daemon
                 && std::io::stdin().is_terminal()
                 && std::io::stderr().is_terminal();
             let request = build_connect_request(args)?;
+            if let Request::Connect { properties, .. } = &request
+                && cli.backend == Backend::ActiveX
+            {
+                anyhow::ensure!(
+                    !properties.remote_guard_mode()?.unwrap_or_default().is_enabled(),
+                    "remote credential guard requires --backend daemon"
+                );
+                anyhow::ensure!(
+                    !properties.restricted_admin().unwrap_or(false),
+                    "Restricted Admin Mode requires --backend daemon"
+                );
+                ensure_activex_backend(&endpoint).await?;
+            }
             if should_start {
                 crate::daemon_lifecycle::ensure_started(&endpoint, crate::daemon_lifecycle::Settings::default())
                     .await?;
+            }
+            if wait {
+                return connect_and_wait(&endpoint, request).await;
             }
             if interactive {
                 return connect_interactively(&endpoint, request).await;
@@ -1177,7 +1314,15 @@ pub async fn run(cli: Cli) -> anyhow::Result<()> {
             return run_sandbox_command(args);
         }
         Command::Disconnect(args) => return disconnect_session(&endpoint, args, cli.backend).await,
+        Command::Logoff(args) => return logoff_session(&endpoint, args).await,
         Command::Status => Request::Status,
+        Command::WaitFrame {
+            after_frame,
+            timeout_ms,
+        } => Request::WaitFrame {
+            after_frame,
+            timeout_ms,
+        },
         Command::QueryProps(args) => Request::QueryProps {
             filter: args
                 .filter
@@ -1414,6 +1559,10 @@ fn daemon_settings(args: DaemonArgs) -> anyhow::Result<crate::daemon_lifecycle::
     let drives = args.rdpdr_drives;
     #[cfg(not(windows))]
     let drives = Vec::new();
+    #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
+    let download_dir = args.rdpdr_download_dir;
+    #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
+    let download_dir = None;
     #[cfg(windows)]
     let smartcard = args.smartcard;
     #[cfg(not(windows))]
@@ -1422,12 +1571,93 @@ fn daemon_settings(args: DaemonArgs) -> anyhow::Result<crate::daemon_lifecycle::
         overlay,
         skip_certificate_check: args.skip_certificate_check,
         rdpdr_drives: drives,
+        rdpdr_download_dir: download_dir,
         smartcard,
     })
 }
 
+#[cfg(any(windows, target_os = "macos", target_os = "linux"))]
+fn parse_rdpdr_download_dir(input: &str) -> Result<PathBuf, String> {
+    let path = PathBuf::from(input);
+    if !path.is_absolute() || !path.is_dir() {
+        return Err("rdpdr download directory must be an existing absolute directory".to_owned());
+    }
+    Ok(path)
+}
+
 async fn run_daemon_foreground(endpoint: Endpoint, args: DaemonArgs) -> anyhow::Result<()> {
     daemon_settings(args)?.run(endpoint).await
+}
+
+async fn session_info(endpoint: &Endpoint, args: SessionInfoArgs) -> anyhow::Result<()> {
+    let info = match transport::send_request(endpoint, &Request::SessionInfo).await? {
+        Response::Ok(Payload::SessionInfo(info)) => info,
+        Response::Ok(_) => anyhow::bail!("unexpected response to session info request"),
+        Response::Err(error) => return Err(DaemonRequestError(error).into()),
+    };
+    match args.format {
+        OutputFormat::Human => print_payload(Payload::SessionInfo(info)),
+        OutputFormat::Json | OutputFormat::Ndjson => {
+            use ironrdp_rpc::ipc::{LogonErrorInfo, MonitorInfo, NetworkCharacteristicsInfo, SessionInfo};
+            use serde_json::json;
+
+            // Every type is destructured without `..`, so a field added to one fails to compile here until it's written.
+            let SessionInfo {
+                remote_session_id,
+                logon_complete,
+                network,
+                monitors,
+                logon_error,
+            } = info;
+            let network = network.map(
+                |NetworkCharacteristicsInfo {
+                     base_rtt_ms,
+                     bandwidth_kbps,
+                     average_rtt_ms,
+                 }| {
+                    json!({
+                        "base_rtt_ms": base_rtt_ms,
+                        "bandwidth_kbps": bandwidth_kbps,
+                        "average_rtt_ms": average_rtt_ms,
+                    })
+                },
+            );
+            let monitors = monitors
+                .into_iter()
+                .map(
+                    |MonitorInfo {
+                         left,
+                         top,
+                         right,
+                         bottom,
+                         primary,
+                     }| {
+                        json!({ "left": left, "top": top, "right": right, "bottom": bottom, "primary": primary })
+                    },
+                )
+                .collect::<Vec<_>>();
+            let logon_error = logon_error.map(
+                |LogonErrorInfo {
+                     notification_type,
+                     notification_data,
+                 }| {
+                    json!({ "notification_type": notification_type, "notification_data": notification_data })
+                },
+            );
+            println!(
+                "{}",
+                serde_json::to_string(&json!({
+                    "type": "session_info",
+                    "remote_session_id": remote_session_id,
+                    "logon_complete": logon_complete,
+                    "network": network,
+                    "monitors": monitors,
+                    "logon_error": logon_error,
+                }))?
+            );
+        }
+    }
+    Ok(())
 }
 
 async fn list_sessions(endpoint: &Endpoint) -> anyhow::Result<()> {
@@ -1458,6 +1688,12 @@ async fn disconnect_session(endpoint: &Endpoint, args: DisconnectArgs, backend: 
     }
     crate::daemon_lifecycle::disconnect_session(endpoint, args.server).await?;
     println!("session disconnected; daemon remains running");
+    Ok(())
+}
+
+async fn logoff_session(endpoint: &Endpoint, args: LogoffArgs) -> anyhow::Result<()> {
+    crate::daemon_lifecycle::logoff_session(endpoint, core::time::Duration::from_secs(args.timeout_secs)).await?;
+    println!("user logged off; daemon remains running");
     Ok(())
 }
 
@@ -1494,6 +1730,7 @@ fn build_connect_request(args: ConnectArgs) -> anyhow::Result<Request> {
                 eprintln!("warning: skipped entry in {}: {error}", path.display());
             }
         }
+        ironrdp_daemon::apply_rdp_launch_companion(path, &mut properties);
     }
 
     // `--prop` overrides win over the .rdp file but lose to the named flags below.
@@ -1515,9 +1752,36 @@ fn build_connect_request(args: ConnectArgs) -> anyhow::Result<Request> {
     if let Some(domain) = args.domain {
         properties.set_domain(domain);
     }
+    if let Some(mode) = args.remote_guard {
+        properties.set_remote_guard_mode(match mode {
+            RemoteGuardArg::Negotiate => ironrdp_cfg::RemoteGuardMode::Negotiate,
+            RemoteGuardArg::Ntlm => ironrdp_cfg::RemoteGuardMode::Ntlm,
+            RemoteGuardArg::Kerberos => ironrdp_cfg::RemoteGuardMode::Kerberos,
+        });
+    }
+    if args.restricted_admin {
+        properties.set_restricted_admin(true);
+    }
 
     #[cfg(windows)]
     {
+        if let Some(service_id) = args.hvsocket_service_id {
+            properties.clear_named_pipe();
+            properties.set_hvsocket_enabled(true);
+            properties.set_hvsocket_service_id(service_id);
+        }
+
+        if let Some(directory) = args.wslg_shared_memory_path {
+            properties.set_wslg_shared_memory_path(directory);
+        }
+
+        if !args.plugins.is_empty() {
+            // The connection resolves the names through the registry, as msrdc does.
+            let mut names: Vec<String> = properties.optional_addins().map(str::to_owned).collect();
+            names.extend(args.plugins.iter().cloned());
+            properties.set_optional_addins(names.iter().map(String::as_str));
+        }
+
         if let Some(vm_id) = args.vmconnect {
             properties.clear_named_pipe();
             properties.set_vmconnect_id(vm_id);
@@ -1569,6 +1833,116 @@ fn build_connect_request(args: ConnectArgs) -> anyhow::Result<Request> {
         properties,
         log_directive: args.log_directive,
     })
+}
+
+/// Connects and returns only once the session ends: `Ok` for a graceful end, an error otherwise.
+///
+/// A session already active at this endpoint to the same server and port is waited on rather than
+/// refused, so a supervisor that restarts this command (as WSLGd restarts its RDP client) keeps the
+/// session. The wait follows that one session by its number, never a session that replaces it.
+async fn connect_and_wait(endpoint: &Endpoint, request: Request) -> anyhow::Result<()> {
+    use ironrdp_rpc::ipc::AgentErrorCategory;
+
+    const POLL_INTERVAL: core::time::Duration = core::time::Duration::from_secs(1);
+
+    let Request::Connect { properties, .. } = &request else {
+        anyhow::bail!("expected a connect request");
+    };
+    let requested = requested_endpoint(properties)?;
+
+    let mut status = match transport::send_request(endpoint, &request).await? {
+        // The daemon refuses every other connect while this session is connecting, so the session
+        // it reports now is the one this request started.
+        Response::Ok(_) => query_status(endpoint).await?,
+        Response::Err(error) if error.category == AgentErrorCategory::Conflict => {
+            let status = query_status(endpoint).await?;
+            let active = status
+                .destination
+                .as_deref()
+                .and_then(|destination| ironrdp_daemon::known_certificates::normalize_endpoint(destination).ok());
+            anyhow::ensure!(requested.is_some() && requested == active, "{}", error.message);
+            eprintln!(
+                "waiting on the session already active at {}",
+                status.destination.as_deref().unwrap_or_default()
+            );
+            status
+        }
+        Response::Err(error) => anyhow::bail!("{error}"),
+    };
+    let session_id = status
+        .session_id
+        .context("the daemon does not number its sessions; restart it with this version to use --wait")?;
+
+    loop {
+        if let Some(outcome) = session_outcome(session_id, &status) {
+            return outcome;
+        }
+        tokio::time::sleep(POLL_INTERVAL).await;
+        status = query_status(endpoint).await?;
+    }
+}
+
+/// The outcome of session `session_id` according to `status`, or `None` while it lasts.
+fn session_outcome(session_id: u64, status: &ironrdp_rpc::ipc::StatusInfo) -> Option<anyhow::Result<()>> {
+    use ironrdp_rpc::ipc::ConnState;
+
+    if status.state == ConnState::NoSession {
+        return Some(Err(anyhow::anyhow!("the daemon no longer has the session")));
+    }
+    if status.session_id != Some(session_id) {
+        return Some(Err(anyhow::anyhow!(
+            "the session ended and the daemon started another one in its place"
+        )));
+    }
+    match status.state {
+        ConnState::Connecting | ConnState::Connected | ConnState::Disconnecting => None,
+        ConnState::Disconnected => Some(Ok(())),
+        ConnState::Failed => Some(Err(anyhow::anyhow!(
+            "{}",
+            status.message.as_deref().unwrap_or("connection failed")
+        ))),
+        ConnState::NoSession => Some(Err(anyhow::anyhow!("the daemon no longer has the session"))),
+    }
+}
+
+async fn query_status(endpoint: &Endpoint) -> anyhow::Result<ironrdp_rpc::ipc::StatusInfo> {
+    match transport::send_request(endpoint, &Request::Status).await? {
+        Response::Ok(Payload::Status(status)) => Ok(status),
+        Response::Ok(_) => anyhow::bail!("unexpected status response"),
+        Response::Err(error) => anyhow::bail!("{error}"),
+    }
+}
+
+/// The normalized `host:port` endpoint a connect request names, chosen as the client chooses its
+/// destination: `full address`, else `alternate full address`, with `server port` when the address
+/// has no port, and the default port otherwise.
+///
+/// `None` when the request names no server, as when the daemon's overlay supplies it, and for
+/// VMConnect, whose endpoint is the Hyper-V host rather than the VM: an endpoint that does not
+/// identify the session never matches an active one.
+fn requested_endpoint(properties: &PropertySet) -> anyhow::Result<Option<String>> {
+    if properties.vmconnect_id().is_some() {
+        return Ok(None);
+    }
+    let address = match properties.full_address().context("invalid 'full address'")? {
+        Some(address) => Some(address),
+        None => properties
+            .alternate_full_address()
+            .context("invalid 'alternate full address'")?,
+    };
+    let Some(address) = address else {
+        return Ok(None);
+    };
+    let port = match address.port {
+        Some(port) => Some(port),
+        None => properties.server_port().context("invalid 'server port'")?,
+    };
+    let endpoint = TargetAddr {
+        host: address.host,
+        port,
+    }
+    .to_string();
+    ironrdp_daemon::known_certificates::normalize_endpoint(&endpoint).map(Some)
 }
 
 /// Connects, waits for the outcome, and, like mstsc, offers to accept a server certificate that
@@ -1783,6 +2157,29 @@ async fn run_rail(endpoint: &Endpoint, args: RailArgs) -> anyhow::Result<()> {
             arguments: arguments.unwrap_or_default(),
             flags,
         }),
+        RailCommand::Windows => Request::RailWindows,
+        RailCommand::Window { window_id, action } => {
+            let action = match action {
+                RailWindowCommand::Activate => RailWindowAction::Activate,
+                RailWindowCommand::Close => RailWindowAction::SystemCommand(SC_CLOSE),
+                RailWindowCommand::Minimize => RailWindowAction::SystemCommand(SC_MINIMIZE),
+                RailWindowCommand::Maximize => RailWindowAction::SystemCommand(SC_MAXIMIZE),
+                RailWindowCommand::Restore => RailWindowAction::SystemCommand(SC_RESTORE),
+                RailWindowCommand::Move {
+                    left,
+                    top,
+                    right,
+                    bottom,
+                } => RailWindowAction::Move {
+                    left,
+                    top,
+                    right,
+                    bottom,
+                },
+                RailWindowCommand::Command { command } => RailWindowAction::SystemCommand(command),
+            };
+            Request::RailWindowControl(RailWindowControlRequest { window_id, action })
+        }
     };
     let response = transport::send_request(endpoint, &request).await?;
     let payload = match response {
@@ -1790,6 +2187,52 @@ async fn run_rail(endpoint: &Endpoint, args: RailArgs) -> anyhow::Result<()> {
         Response::Err(error) => return Err(DaemonRequestError(error).into()),
     };
     print_rail_payload(payload, format)
+}
+
+// [MS-RDPERP] 2.2.2.6.3 system command values.
+const SC_MINIMIZE: u16 = 0xF020;
+const SC_MAXIMIZE: u16 = 0xF030;
+const SC_CLOSE: u16 = 0xF060;
+const SC_RESTORE: u16 = 0xF120;
+
+fn rail_window_json(window: &RailWindowInfo) -> serde_json::Value {
+    serde_json::json!({
+        "window_id": window.window_id,
+        "owner_window_id": window.owner_window_id,
+        "title": window.title,
+        "x": window.x,
+        "y": window.y,
+        "width": window.width,
+        "height": window.height,
+        "visible": window.visible,
+        "z_index": window.z_index,
+        "active": window.active,
+    })
+}
+
+fn print_rail_windows(list: &RailWindowList) {
+    println!("generation: {}", list.generation);
+    for window in &list.windows {
+        let title = window.title.as_deref().unwrap_or("");
+        // Window titles come from the remote peer.
+        // `escape_debug` keeps printable Unicode readable while escaping terminal control sequences and newlines.
+        let escaped_title = title.escape_debug();
+        println!(
+            "0x{:08x}{} z={} owner={} {} {},{} {}x{}{}{escaped_title}",
+            window.window_id,
+            if window.active { " active" } else { "" },
+            window.z_index.map_or_else(|| "-".to_owned(), |z| z.to_string()),
+            window
+                .owner_window_id
+                .map_or_else(|| "-".to_owned(), |owner| format!("0x{owner:08x}")),
+            if window.visible { "visible" } else { "hidden" },
+            window.x,
+            window.y,
+            window.width,
+            window.height,
+            if title.is_empty() { "" } else { " " },
+        );
+    }
 }
 
 fn print_rail_payload(payload: Payload, format: OutputFormat) -> anyhow::Result<()> {
@@ -1821,6 +2264,8 @@ fn print_rail_payload(payload: Payload, format: OutputFormat) -> anyhow::Result<
                     launch.launch_id, launch.executable, launch.flags
                 );
             }
+            Payload::RailWindows(list) => print_rail_windows(&list),
+            Payload::Empty => println!("ok"),
             _ => anyhow::bail!("unexpected response to RAIL request"),
         },
         OutputFormat::Json => {
@@ -1842,6 +2287,12 @@ fn print_rail_payload(payload: Payload, format: OutputFormat) -> anyhow::Result<
                     "type": "rail_launch",
                     "launch": rail_launch_json(&launch),
                 }),
+                Payload::RailWindows(list) => json!({
+                    "type": "rail_windows",
+                    "generation": list.generation,
+                    "windows": list.windows.iter().map(rail_window_json).collect::<Vec<_>>(),
+                }),
+                Payload::Empty => json!({ "type": "ok" }),
                 _ => anyhow::bail!("unexpected response to RAIL request"),
             };
             println!("{}", serde_json::to_string(&value)?);
@@ -1877,6 +2328,15 @@ fn print_rail_payload(payload: Payload, format: OutputFormat) -> anyhow::Result<
                     "launch": rail_launch_json(&launch),
                 }))?
             ),
+            Payload::RailWindows(list) => {
+                for window in &list.windows {
+                    let mut value = rail_window_json(window);
+                    value["type"] = json!("rail_window");
+                    value["generation"] = json!(list.generation);
+                    println!("{}", serde_json::to_string(&value)?);
+                }
+            }
+            Payload::Empty => println!("{}", serde_json::to_string(&json!({ "type": "ok" }))?),
             _ => anyhow::bail!("unexpected response to RAIL request"),
         },
     }
@@ -2296,6 +2756,18 @@ fn print_request_error(error: &AgentError, format: OutputFormat) -> anyhow::Resu
     }
 }
 
+/// Prints a daemon's error in `format` and exits with status 1.
+/// Any other error, or a failure to print, is returned to the caller.
+fn exit_on_daemon_error(error: anyhow::Error, format: OutputFormat) -> anyhow::Error {
+    if let Some(daemon_error) = error.downcast_ref::<DaemonRequestError>() {
+        if let Err(print_error) = print_request_error(&daemon_error.0, format) {
+            return print_error;
+        }
+        std::process::exit(1);
+    }
+    error
+}
+
 fn push_json_payload(
     values: &mut Vec<serde_json::Value>,
     output_bytes: &mut usize,
@@ -2545,6 +3017,9 @@ fn print_payload(payload: Payload) {
             if let (Some(width), Some(height)) = (status.width, status.height) {
                 println!("resolution: {width}x{height}");
             }
+            if let Some(frame_number) = status.frame_number {
+                println!("frame: {frame_number}");
+            }
             if let Some(message) = status.message {
                 println!("detail: {message}");
             }
@@ -2591,6 +3066,58 @@ fn print_payload(payload: Payload) {
             println!("RAIL generation: {}", status.generation);
             println!("RAIL handshake complete: {}", status.handshake_complete);
         }
+        Payload::SessionInfo(info) => {
+            use ironrdp_rpc::ipc::{LogonErrorInfo, MonitorInfo, NetworkCharacteristicsInfo, SessionInfo};
+
+            // Every type is destructured without `..`, so a field added to one fails to compile here until it's printed.
+            let SessionInfo {
+                remote_session_id,
+                logon_complete,
+                network,
+                monitors,
+                logon_error,
+            } = info;
+            if let Some(remote_session_id) = remote_session_id {
+                println!("remote session id: {remote_session_id}");
+            }
+            println!("logon complete: {logon_complete}");
+            if let Some(NetworkCharacteristicsInfo {
+                base_rtt_ms,
+                bandwidth_kbps,
+                average_rtt_ms,
+            }) = network
+            {
+                let mut parts = vec![format!("average rtt {average_rtt_ms} ms")];
+                if let Some(base_rtt_ms) = base_rtt_ms {
+                    parts.push(format!("base rtt {base_rtt_ms} ms"));
+                }
+                if let Some(bandwidth_kbps) = bandwidth_kbps {
+                    parts.push(format!("bandwidth {bandwidth_kbps} kbps"));
+                }
+                println!("network: {}", parts.join(", "));
+            }
+            for (
+                index,
+                MonitorInfo {
+                    left,
+                    top,
+                    right,
+                    bottom,
+                    primary,
+                },
+            ) in monitors.into_iter().enumerate()
+            {
+                let primary = if primary { " (primary)" } else { "" };
+                println!("monitor {index}: {left},{top} to {right},{bottom}{primary}");
+            }
+            if let Some(LogonErrorInfo {
+                notification_type,
+                notification_data,
+            }) = logon_error
+            {
+                println!("logon notification: type 0x{notification_type:08x}, data 0x{notification_data:08x}");
+            }
+        }
         Payload::RailEvents(events) => {
             println!("RAIL generation: {}", events.generation);
             for event in &events.events {
@@ -2600,6 +3127,7 @@ fn print_payload(payload: Payload) {
         Payload::RailLaunch(launch) => {
             println!("queued RAIL launch {}: {}", launch.launch_id, launch.executable);
         }
+        Payload::RailWindows(list) => print_rail_windows(&list),
         Payload::ClipboardText(text) | Payload::ClipboardHtml(text) => match text {
             Some(text) => println!("{text}"),
             None => println!("(empty)"),
@@ -2688,6 +3216,10 @@ fn property_description(key: &str) -> Option<&'static str> {
         "compression" => "enable bulk data compression (0/1)",
         "audiomode" => "remote audio mode (0 = play on client, 1 = play on server, 2 = disabled)",
         "redirectclipboard" => "enable clipboard redirection (0/1)",
+        "redirectprinters" => {
+            "redirect the local default Windows printer; settings persist per server (0/1, Windows only)"
+        }
+        "redirectcomports" => "redirect every local serial (COM) and parallel (LPT) port (0/1, Windows only)",
         "enablecredsspsupport" => "enable CredSSP/NLA authentication (0/1)",
         "alternate shell" => "program to launch on connect instead of the desktop shell",
         "shell working directory" => "working directory for the alternate shell or RemoteApp program",
@@ -2724,6 +3256,7 @@ fn property_description(key: &str) -> Option<&'static str> {
         "ironrdp_fakeeventsinterval" => "interval in minutes between synthetic keep-alive input events",
         "ironrdp_rdcleanpathtoken" => "RDCleanPath authentication token (secret)",
         "ironrdp_rdcleanpathurl" => "RDCleanPath proxy URL",
+        "ironrdp_gatewayrpch" => "use authenticated RPC over HTTP for the RD gateway instead of HTTP/WebSocket (0/1)",
         "ironrdp_serverpointer" => "render the server-side pointer instead of a client-drawn pointer (0/1)",
         _ => return None,
     };
@@ -2738,17 +3271,13 @@ mod tests {
     use clap::{CommandFactory as _, Parser as _};
     #[cfg(windows)]
     use ironrdp_cfg::PropertySetExt as _;
-    #[cfg(windows)]
     use ironrdp_rpc::ipc::Request;
 
-    use super::Command;
     #[cfg(windows)]
     use super::SandboxCommand;
-    #[cfg(windows)]
-    use super::build_connect_request;
     use super::{
-        Backend, CertCommand, Cli, CommonExecutionArgs, MAX_UNICODE_TEXT_CHARS, NowExecutionKind, SessionCommand,
-        build_now_execution, endpoint_from_arg, run, should_auto_start,
+        Backend, CertCommand, Cli, Command, CommonExecutionArgs, MAX_UNICODE_TEXT_CHARS, NowExecutionKind,
+        SessionCommand, build_connect_request, build_now_execution, endpoint_from_arg, run, should_auto_start,
     };
 
     #[test]
@@ -2775,6 +3304,39 @@ mod tests {
         assert!(!should_auto_start(Backend::Daemon, true, false, false));
         assert!(!should_auto_start(Backend::Daemon, false, true, false));
         assert!(!should_auto_start(Backend::ActiveX, false, false, true));
+    }
+
+    // oracle: mutant accepting an invalid or ambiguous download directory.
+    #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn daemon_download_directory_is_explicit_and_unambiguous() {
+        let directory = std::env::current_dir().expect("directory");
+        let path = directory.to_str().expect("UTF-8");
+        let cli = Cli::try_parse_from(["ironrdp-agent", "daemon", "start", "--rdpdr-download-dir", path])
+            .expect("download option");
+        let Some(Command::Daemon(super::DaemonCommand::Start(args))) = cli.command else {
+            panic!("expected daemon start");
+        };
+        let settings = super::daemon_settings(args.daemon).expect("settings");
+        assert_eq!(settings.rdpdr_download_dir.as_ref(), Some(&directory));
+        assert!(Cli::try_parse_from(["ironrdp-agent", "daemon", "start", "--rdpdr-download-dir"]).is_err());
+        assert!(
+            Cli::try_parse_from([
+                "ironrdp-agent",
+                "daemon",
+                "start",
+                "--rdpdr-download-dir",
+                path,
+                "--rdpdr-download-dir",
+                path,
+            ])
+            .is_err()
+        );
+        for invalid in ["", "relative", "/nonexistent-ircef-download-directory"] {
+            assert!(
+                Cli::try_parse_from(["ironrdp-agent", "daemon", "start", "--rdpdr-download-dir", invalid]).is_err()
+            );
+        }
     }
 
     #[tokio::test]
@@ -3021,5 +3583,333 @@ mod tests {
 
         assert!(request.no_profile);
         assert!(request.non_interactive);
+    }
+
+    fn remote_guard_cli_parse(extra: &[&str]) -> Result<Cli, clap::Error> {
+        let mut arguments = vec![
+            "ironrdp-agent",
+            "connect",
+            "--server",
+            "remote-guard.invalid",
+            "--username",
+            "remote_guard_user",
+            "--password=",
+            "--domain",
+            "REMOTE_GUARD",
+        ];
+        arguments.extend_from_slice(extra);
+        Cli::try_parse_from(arguments)
+    }
+
+    fn remote_guard_cli_properties(extra: &[&str]) -> ironrdp_propertyset::PropertySet {
+        let cli = remote_guard_cli_parse(extra).unwrap_or_else(|_| panic!("fixed connect arguments must parse"));
+        let Some(Command::Connect(args)) = cli.command else {
+            panic!("expected connect arguments");
+        };
+        let request = build_connect_request(args).unwrap_or_else(|_| panic!("parse-only connect request must build"));
+        let Request::Connect { properties, .. } = request else {
+            panic!("expected connect request");
+        };
+        properties
+    }
+
+    fn remote_guard_assert_cli_mode(
+        properties: &ironrdp_propertyset::PropertySet,
+        mode: ironrdp_cfg::RemoteGuardMode,
+        value: i64,
+    ) {
+        use ironrdp_cfg::PropertySetExt as _;
+
+        assert_eq!(properties.remote_guard_mode(), Ok(Some(mode)));
+        assert_eq!(properties.get::<i64>("ironrdp_remote_guard"), Some(value));
+        assert_eq!(properties.get::<&str>("ironrdp_remote_guard"), None);
+    }
+
+    #[test]
+    fn remote_guard_cli_bare_flag_defaults_to_negotiate() {
+        let properties = remote_guard_cli_properties(&["--remote-guard"]);
+        remote_guard_assert_cli_mode(&properties, ironrdp_cfg::RemoteGuardMode::Negotiate, 1);
+    }
+
+    #[test]
+    fn remote_guard_cli_explicit_modes_use_property_values() {
+        for (spelling, mode, value) in [
+            ("negotiate", ironrdp_cfg::RemoteGuardMode::Negotiate, 1),
+            ("ntlm", ironrdp_cfg::RemoteGuardMode::Ntlm, 2),
+            ("kerberos", ironrdp_cfg::RemoteGuardMode::Kerberos, 3),
+        ] {
+            let properties = remote_guard_cli_properties(&["--remote-guard", spelling]);
+            remote_guard_assert_cli_mode(&properties, mode, value);
+        }
+    }
+
+    #[test]
+    fn remote_guard_cli_omission_preserves_property() {
+        use ironrdp_cfg::PropertySetExt as _;
+
+        let properties = remote_guard_cli_properties(&[]);
+        assert_eq!(properties.remote_guard_mode(), Ok(None));
+        assert_eq!(properties.get::<i64>("ironrdp_remote_guard"), None);
+        assert_eq!(properties.get::<&str>("ironrdp_remote_guard"), None);
+        for (property, mode, value) in [
+            ("ironrdp_remote_guard:i:0", ironrdp_cfg::RemoteGuardMode::Disabled, 0),
+            ("ironrdp_remote_guard:i:1", ironrdp_cfg::RemoteGuardMode::Negotiate, 1),
+            ("ironrdp_remote_guard:i:2", ironrdp_cfg::RemoteGuardMode::Ntlm, 2),
+            ("ironrdp_remote_guard:i:3", ironrdp_cfg::RemoteGuardMode::Kerberos, 3),
+        ] {
+            let properties = remote_guard_cli_properties(&["--prop", property]);
+            remote_guard_assert_cli_mode(&properties, mode, value);
+        }
+        let named = remote_guard_cli_properties(&["--prop", "ironrdp_remote_guard:s:ntlm"]);
+        assert_eq!(named.remote_guard_mode(), Ok(Some(ironrdp_cfg::RemoteGuardMode::Ntlm)));
+    }
+
+    #[test]
+    fn remote_guard_cli_flag_overrides_property() {
+        for (flag, mode, value) in [
+            (&["--remote-guard"][..], ironrdp_cfg::RemoteGuardMode::Negotiate, 1),
+            (
+                &["--remote-guard", "negotiate"][..],
+                ironrdp_cfg::RemoteGuardMode::Negotiate,
+                1,
+            ),
+            (&["--remote-guard", "ntlm"][..], ironrdp_cfg::RemoteGuardMode::Ntlm, 2),
+            (
+                &["--remote-guard", "kerberos"][..],
+                ironrdp_cfg::RemoteGuardMode::Kerberos,
+                3,
+            ),
+        ] {
+            for (property, property_value) in [
+                ("ironrdp_remote_guard:i:0", 0),
+                ("ironrdp_remote_guard:i:1", 1),
+                ("ironrdp_remote_guard:i:2", 2),
+                ("ironrdp_remote_guard:i:3", 3),
+                ("ironrdp_remote_guard:s:kerberos", -1),
+            ] {
+                if property_value == value {
+                    continue;
+                }
+                for property_first in [true, false] {
+                    let mut arguments = Vec::new();
+                    if property_first {
+                        arguments.extend_from_slice(&["--prop", property]);
+                        arguments.extend_from_slice(flag);
+                    } else {
+                        arguments.extend_from_slice(flag);
+                        arguments.extend_from_slice(&["--prop", property]);
+                    }
+                    let properties = remote_guard_cli_properties(&arguments);
+                    remote_guard_assert_cli_mode(&properties, mode, value);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn remote_guard_cli_repeated_properties_are_last_writer_wins() {
+        let cases = [
+            ("ironrdp_remote_guard:i:0", ironrdp_cfg::RemoteGuardMode::Disabled, 0),
+            ("ironrdp_remote_guard:i:1", ironrdp_cfg::RemoteGuardMode::Negotiate, 1),
+            ("ironrdp_remote_guard:i:2", ironrdp_cfg::RemoteGuardMode::Ntlm, 2),
+            ("ironrdp_remote_guard:i:3", ironrdp_cfg::RemoteGuardMode::Kerberos, 3),
+        ];
+        for (first, _, first_value) in cases {
+            for (last, mode, value) in cases {
+                if first_value == value {
+                    continue;
+                }
+                let properties = remote_guard_cli_properties(&["--prop", first, "--prop", last]);
+                remote_guard_assert_cli_mode(&properties, mode, value);
+            }
+        }
+    }
+
+    #[test]
+    fn remote_guard_cli_rejects_invalid_flag_values() {
+        for value in ["disabled", "kerberos-ntlm", "kerberos_ntlm"] {
+            let error = match remote_guard_cli_parse(&["--remote-guard", value]) {
+                Ok(_) => panic!("invalid remote guard spelling must fail"),
+                Err(error) => error,
+            };
+            assert_eq!(error.kind(), clap::error::ErrorKind::InvalidValue);
+        }
+    }
+
+    #[test]
+    fn remote_guard_cli_invalid_property_remains_explicit() {
+        use ironrdp_cfg::PropertySetExt as _;
+
+        let properties = remote_guard_cli_properties(&["--prop", "ironrdp_remote_guard:i:4"]);
+        assert_eq!(properties.get::<i64>("ironrdp_remote_guard"), Some(4));
+        assert_eq!(properties.get::<&str>("ironrdp_remote_guard"), None);
+        assert_eq!(properties.remote_guard_mode(), Err(ironrdp_cfg::InvalidRemoteGuardMode));
+
+        let properties = remote_guard_cli_properties(&["--prop", "ironrdp_remote_guard:s:kerberos-ntlm"]);
+        assert_eq!(properties.get::<&str>("ironrdp_remote_guard"), Some("kerberos-ntlm"));
+        assert_eq!(properties.get::<i64>("ironrdp_remote_guard"), None);
+        assert_eq!(properties.remote_guard_mode(), Err(ironrdp_cfg::InvalidRemoteGuardMode));
+    }
+
+    fn remote_guard_cli_dispatch_error(extra: &[&str]) -> anyhow::Error {
+        use core::future::Future as _;
+        use core::task::{Context, Poll, Waker};
+
+        let mut arguments = vec!["--backend", "active-x", "--endpoint", "remote-guard\0invalid"];
+        arguments.extend_from_slice(extra);
+        let cli = remote_guard_cli_parse(&arguments).expect("fixed ActiveX connect arguments must parse");
+        let mut dispatch = std::pin::pin!(run(cli));
+        match dispatch.as_mut().poll(&mut Context::from_waker(Waker::noop())) {
+            Poll::Ready(Err(error)) => error,
+            Poll::Ready(Ok(())) => panic!("ActiveX dispatch must not succeed"),
+            Poll::Pending => panic!("ActiveX policy must finish before asynchronous I/O"),
+        }
+    }
+
+    #[test]
+    fn remote_guard_cli_activex_rejects_enabled_before_dispatch() {
+        for arguments in [
+            vec!["--remote-guard"],
+            vec!["--remote-guard", "ntlm"],
+            vec!["--prop", "ironrdp_remote_guard:i:1"],
+            vec!["--prop", "ironrdp_remote_guard:i:2"],
+        ] {
+            let error = remote_guard_cli_dispatch_error(&arguments);
+            assert_eq!(error.to_string(), "remote credential guard requires --backend daemon");
+            assert!(error.downcast_ref::<ironrdp_cfg::InvalidRemoteGuardMode>().is_none());
+        }
+    }
+
+    #[test]
+    fn restricted_admin_cli_flag_sets_property() {
+        use ironrdp_cfg::PropertySetExt as _;
+
+        let properties = remote_guard_cli_properties(&["--restricted-admin"]);
+        assert_eq!(properties.restricted_admin(), Some(true));
+        assert_eq!(properties.get::<i64>("ironrdp_restricted_admin"), Some(1));
+
+        let properties = remote_guard_cli_properties(&[]);
+        assert_eq!(properties.restricted_admin(), None);
+
+        let properties = remote_guard_cli_properties(&["--prop", "ironrdp_restricted_admin:i:1"]);
+        assert_eq!(properties.restricted_admin(), Some(true));
+    }
+
+    #[test]
+    fn restricted_admin_cli_conflicts_with_remote_guard() {
+        let Err(error) = remote_guard_cli_parse(&["--restricted-admin", "--remote-guard"]) else {
+            panic!("--restricted-admin and --remote-guard must conflict");
+        };
+        assert_eq!(error.kind(), clap::error::ErrorKind::ArgumentConflict);
+    }
+
+    #[test]
+    fn restricted_admin_cli_activex_rejects_before_dispatch() {
+        for arguments in [
+            vec!["--restricted-admin"],
+            vec!["--prop", "ironrdp_restricted_admin:i:1"],
+        ] {
+            let error = remote_guard_cli_dispatch_error(&arguments);
+            assert_eq!(error.to_string(), "Restricted Admin Mode requires --backend daemon");
+        }
+    }
+
+    #[test]
+    fn remote_guard_cli_activex_rejects_invalid_merged_mode() {
+        for property in [
+            "ironrdp_remote_guard:i:-1",
+            "ironrdp_remote_guard:i:4",
+            "ironrdp_remote_guard:s:kerberos-ntlm",
+        ] {
+            let error = remote_guard_cli_dispatch_error(&["--prop", property]);
+            assert_eq!(
+                error.downcast_ref::<ironrdp_cfg::InvalidRemoteGuardMode>(),
+                Some(&ironrdp_cfg::InvalidRemoteGuardMode)
+            );
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn remote_guard_cli_activex_disabled_keeps_backend_routing() {
+        for arguments in [vec![], vec!["--prop", "ironrdp_remote_guard:i:0"]] {
+            let error = remote_guard_cli_dispatch_error(&arguments);
+            assert_eq!(
+                error.to_string(),
+                "ActiveX RPC endpoint is unavailable at \\\\.\\pipe\\remote-guard\0invalid; start an ActiveX host with IRONRDP_ACTIVEX_RPC=1"
+            );
+        }
+    }
+
+    /// The endpoint requested by `.rdp` file `lines`.
+    fn requested(lines: &[&str]) -> Option<String> {
+        let mut properties = ironrdp_propertyset::PropertySet::new();
+        ironrdp_rdpfile::load(&mut properties, &lines.join("\r\n")).expect("valid .rdp lines");
+        super::requested_endpoint(&properties).expect("valid properties")
+    }
+
+    // oracle: mutant a requested_endpoint that drops the port or ignores the address fallbacks
+    #[rstest::rstest]
+    #[case::default_port(&["full address:s:RDP.example.test"], Some("rdp.example.test:3389"))]
+    #[case::own_port(&["full address:s:rdp.example.test:3390"], Some("rdp.example.test:3390"))]
+    #[case::server_port(&["full address:s:rdp.example.test", "server port:i:3391"], Some("rdp.example.test:3391"))]
+    #[case::alternate(&["alternate full address:s:alt.example.test"], Some("alt.example.test:3389"))]
+    #[case::full_over_alternate(
+        &["full address:s:rdp.example.test", "alternate full address:s:alt.example.test"],
+        Some("rdp.example.test:3389")
+    )]
+    #[case::ipv6(&["full address:s:[fe80::1]:3389"], Some("[fe80::1]:3389"))]
+    #[case::vm_id(
+        &["full address:s:932101F1-54BF-4DE3-8C76-29AADF8B8B10"],
+        Some("932101f1-54bf-4de3-8c76-29aadf8b8b10:3389")
+    )]
+    #[case::no_server(&[], None)]
+    #[case::vmconnect(
+        &["full address:s:hyperv.example.test", "ironrdp_vmconnect:s:932101F1-54BF-4DE3-8C76-29AADF8B8B10"],
+        None
+    )]
+    fn requested_endpoint_identifies_the_target(#[case] lines: &[&str], #[case] expected: Option<&str>) {
+        assert_eq!(requested(lines).as_deref(), expected);
+    }
+
+    fn status(state: ironrdp_rpc::ipc::ConnState, session_id: Option<u64>) -> ironrdp_rpc::ipc::StatusInfo {
+        ironrdp_rpc::ipc::StatusInfo {
+            state,
+            destination: Some("rdp.example.test:3389".to_owned()),
+            width: None,
+            height: None,
+            message: Some("server closed the connection".to_owned()),
+            credentials_loaded: false,
+            untrusted_certificate: None,
+            frame_number: None,
+            session_id,
+        }
+    }
+
+    // oracle: mutant a session_outcome that follows whichever session the daemon reports
+    #[test]
+    fn the_wait_ends_with_its_own_session() {
+        use ironrdp_rpc::ipc::ConnState;
+
+        assert!(super::session_outcome(1, &status(ConnState::Connected, Some(1))).is_none());
+        assert!(matches!(
+            super::session_outcome(1, &status(ConnState::Disconnected, Some(1))),
+            Some(Ok(()))
+        ));
+        let failed = super::session_outcome(1, &status(ConnState::Failed, Some(1)));
+        assert!(
+            matches!(&failed, Some(Err(error)) if error.to_string() == "server closed the connection"),
+            "{failed:?}"
+        );
+        // A session that replaced this one says nothing about how this one ended.
+        let replaced = super::session_outcome(1, &status(ConnState::Connected, Some(2)));
+        assert!(
+            matches!(&replaced, Some(Err(error)) if error.to_string().contains("another one in its place")),
+            "{replaced:?}"
+        );
+        assert!(matches!(
+            super::session_outcome(1, &status(ConnState::NoSession, None)),
+            Some(Err(_))
+        ));
     }
 }

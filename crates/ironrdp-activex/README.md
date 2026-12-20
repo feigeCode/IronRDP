@@ -24,7 +24,128 @@ The crate targets the public MSTSCLib Automation and windowed ActiveX-hosting co
 deliberately not presented as a drop-in binary replacement for Microsoft's `mstscax.dll`.
 Unsupported Automation and raw-interface members return `DISP_E_MEMBERNOTFOUND` or `E_NOTIMPL`
 rather than a false success result. A small set of mstsc-compatible status and lifecycle defaults is
-provided where the published control accepts the operation without starting an unavailable feature.
+provided where the published control accepts the operation without starting an unavailable feature,
+and AdvancedSettings members that mstscax itself treats as deprecated no-ops return `S_FALSE` as it does.
+
+## Build for MsRdpEx
+
+Use a Windows build host with the MSVC x86, x64 and ARM64 tools, Windows SDK, CMake and NASM.
+From the workspace root, install the Rust targets once, then run the packaging script:
+
+```powershell
+rustup target add i686-pc-windows-msvc x86_64-pc-windows-msvc aarch64-pc-windows-msvc
+.\crates\ironrdp-activex\build-runtimes.ps1
+```
+
+The script builds the locked release profile and stages `target\ironrdp-activex\runtimes\<RID>\native\ironrdpax.dll` for `win-x86`, `win-x64` and `win-arm64`.
+Pass the `target\ironrdp-activex` directory to the MsRdpEx packager, not an individual DLL.
+Use `-OutputDirectory <root>` to change that directory or `-RuntimeIdentifier win-x64` to build one target.
+Pin the IronRDP revision for reproducible packaging; the embedded file version identifies the Cargo version, not the revision.
+Use the architecture matching the host process and load the public COM factory directly, without hooking the control.
+
+## MsRdpEx options
+
+The host parses extended `.rdp` lines and forwards trusted options through `IMsRdpExtendedSettings::Property`, not `IRemoteDesktopClientSettings::ApplySettings`.
+Set connection options before `Connect`.
+Names are case-insensitive.
+
+| Property | Type and behavior |
+| --- | --- |
+| `UserSpecifiedServerName` | `VT_BSTR` DNS name or IP without port for TLS and CredSSP. Direct TCP still connects to `Server`; an empty string restores its identity. Other transports and VMConnect reject an override. |
+| `KDCProxyURL` | `VT_BSTR` HTTPS URL without credentials, query or fragment. Empty clears it. |
+| `DisableUDPTransport` | `VT_BOOL`, true disables UDP negotiation. |
+| `DisableCredentialsDelegation`, `RestrictedLogon`, `RedirectedAuthentication` | `VT_BOOL`; require Restricted Admin or Remote Credential Guard when disabling delegation. The two modes are mutually exclusive. |
+| `KerbCertificateLogon`, `KerbCertificateLogonEnabled` | Aliases. Set `PasswordContainsSCardPin` to the same value; see [Smart-card sign-in](#smart-card-sign-in). |
+| `ClearTextPassword`, `GatewayPassword` | Testing only: write-only `VT_BSTR` inputs to the existing credential setters. Reads return `E_NOTIMPL`. Never put passwords or PINs in files or logs. |
+| `NegotiateSecurityLayer` | `VT_BOOL`; false is supported only with a VMConnect PCB. |
+| `AllowBackgroundInput` | `VT_BOOL`, accepts host input without focus. |
+| `EnableRelativeMouse` | `VT_BOOL`, alias for `AllowRelativeMouseMode`, which enables the Ctrl+Alt+backslash toggle when negotiated. |
+| `EnableMouseJiggler` | `VT_BOOL`, off by default. Sends remote input directly while connected, without moving the local pointer or changing the focus policy. |
+| `MouseJigglerInterval`, `MouseJigglerMethod` | `VT_I4` or `VT_UI4` in, `VT_I4` out. Interval is 1 to 2,147,483 seconds (default 60). Method 0 moves one pixel and back; 1 sends F15 down and up. |
+
+`ConnectToChildSession`, `IgnoreAuthenticationLevel` and `EnableHardwareMode=true` return `E_NOTIMPL`.
+Use the normal `AuthenticationLevel` policy for certificate validation.
+
+### Recording and output mirror
+
+Capture is off by default.
+Configure the destination before enabling an output, then set `VideoRecordingEnabled` or `DumpBitmapUpdates` to true.
+Both enable `OutputMirrorEnabled`; set only that property for in-memory capture.
+All three switches and `VideoRecordingCursor` are `VT_BOOL`.
+Enabling cursor capture composites the remote pointer into the shadow and recordings, not the displayed desktop.
+Only presented desktop frames are captured, not host chrome, credential dialogs or separate RemoteApp surfaces.
+Screen content itself may be sensitive; use a trusted output directory or pipe and obtain consent before recording.
+
+| Property | Type and behavior |
+| --- | --- |
+| `RecordingPath` | `VT_BSTR` absolute root directory. Empty selects `%LOCALAPPDATA%\MsRdpEx\recordings`. |
+| `RecordingSessionId` | `VT_BSTR` hyphenated GUID without braces. Empty selects the control's `GetSessionId` GUID. |
+| `RecordingPipeName` | `VT_BSTR` bare local pipe name. Empty selects files. |
+| `VideoRecordingQuality` | `VT_I4` or `VT_UI4`, clamped as unsigned to 1 through 10, default 5. |
+| `VideoRecordingFrameRate` | `VT_I4` or `VT_UI4`, clamped to 0 through 30 frames per second. Zero uses the encoder default. Both numeric properties read as `VT_I4`. |
+| `RecordingError` | Read-only `VT_I4` HRESULT for asynchronous capture failures; zero if clear. |
+
+Video requires an architecture-matched Cadeau `xmf.dll` with recorder and bip-buffer exports, including `XmfRecorder_GetTimeout` and `XmfRecorder_Timeout`.
+Set `MSRDPEX_XMF_DLL` to its absolute path or place it beside `ironrdpax.dll`.
+Enabling video fails if the encoder is unavailable; mirroring and bitmap dumps do not require it.
+The packaging script does not distribute XMF.
+
+Files go under `<RecordingPath>\<RecordingSessionId>`.
+Each video segment is `recording-N.webm` starting at zero; a resize starts another segment.
+`recording.json` contains `sessionId`, `startTime`, `duration` and `files` entries with `fileName`, `startTime` and `duration`.
+Start times are Unix timestamps in seconds; durations are elapsed seconds.
+The encoder writes streaming WebM directly, without a final remux.
+When the desktop goes idle, the worker writes the last pending frame at the encoder's deadline without waiting for another update or for recording to stop.
+Pipe mode sends raw WebM to `\\.\pipe\<name>` instead of writing video files or a manifest.
+Listen before enabling video and accept a new connection for each segment.
+Bitmap dumps write full top-down 32-bit `frame_NNNN.bmp` images and `frame_meta.psv` independently of video.
+Use a fresh GUID for a new recording; existing output files are not replaced.
+
+Set each output switch to false to stop and finalize it.
+Disconnecting finalizes both outputs and turns off recording, bitmap dumps and mirroring.
+Before the next connection, choose a fresh `RecordingSessionId` for disk output and explicitly re-enable capture.
+An automatic reconnect within the same session keeps capture running.
+Changing an output switch closes the current segment.
+Stop both before changing destination or encoding settings, or before disabling the mirror.
+The worker queues two frames; under load it skips excess video frames but reports an error rather than silently omitting bitmap dumps.
+Each pipe write must complete before recording can finish.
+If a write takes longer than two seconds, the control cancels it and reports `HRESULT_FROM_WIN32(ERROR_TIMEOUT)` through `RecordingError` and the stop call.
+An output failure stops both outputs but keeps the mirror enabled.
+Turn the failed output off and select a fresh session ID before retrying disk output.
+
+#### Run the WebM tests
+
+The default test run skips the three tests that require XMF.
+On Windows, extract `xmf.dll` from the [Cadeau release] archive matching the test process (`cadeau-win-x64.zip` or `cadeau-win-arm64.zip`).
+From the workspace root, set its absolute path and include the ignored tests:
+
+```powershell
+$env:MSRDPEX_XMF_DLL = 'C:\path\to\xmf.dll'
+cargo test --locked -p ironrdp-activex --lib msrdpex -- --include-ignored
+```
+
+These tests use synthetic frames and local pipes to check segment rotation, idle frame delivery and stalled writes without an RDP server.
+
+[Cadeau release]: https://github.com/Devolutions/cadeau/releases/tag/v2026.12.15.0
+
+### Native frame access
+
+Query the control for `IMsRdpExInstance` (`94CDA65A-EFDF-4453-B8B2-2493A12D31C7`) using the 31 methods after `IUnknown` in [RdpInstance.h].
+Query separately for `IMsRdpExFrameSource` (`6B1E2C7A-9F4D-4B8E-A3C5-2D7F0E91B4A6`), which adds only `uint32_t __stdcall GetFrameVersion()` after `IUnknown`.
+The version advances after each committed shadow update.
+`GetSessionId` matches `IMsRdpClientNonScriptable8::CorrelationId` for the lifetime of the instance.
+`GetRdpClient` returns an owned COM reference, both window getters return the same renderer HWND, and `GetLastMousePosition` uses remote desktop pixels.
+Private object pointers, window attachment, shell containers and WTS plugin handoff are unsupported.
+
+Acquire and release the interfaces on the owning apartment.
+One background reader may check the version and probe `GetShadowBitmap`, which returns false without a frame.
+After a successful probe, call `LockShadowBitmap`, call `GetShadowBitmap` again and copy the top-down BGRX pixels using the returned byte stride.
+Pair every lock, including nested locks, with `UnlockShadowBitmap` on the same thread even if the second lookup fails.
+The lock pins the bitmap and its version until the final unlock, not the renderer: updates can continue in a second buffer.
+A different thread cannot release the lease or acquire another one.
+Do not retain the borrowed HDC, HBITMAP or data pointer after unlocking, or release the control while a reader is active.
+
+[RdpInstance.h]: https://github.com/Devolutions/MsRdpEx/blob/2f573d3b00e958e1e50614a8986302316b575d26/include/MsRdpEx/RdpInstance.h
 
 ## Local agent RPC
 
@@ -60,6 +181,22 @@ uses the staged COM configuration. The client-standard `ironrdp_rdcleanpathurl` 
 `ironrdp_rdcleanpathtoken` names are not accepted by the ActiveX RPC surface.
 Certificate validation continues to use the same ActiveX `AuthenticationLevel` policy as direct and gateway sessions.
 
+## Smart-card sign-in
+
+Set `KerbCertificateLogon` and `PasswordContainsSCardPin` to true through `IMsRdpExtendedSettings::Property` while disconnected.
+Both accept `VT_BOOL`, `VT_I4`, or `VT_UI4`; mismatched flags fail at connection time instead of falling back to password authentication.
+Set `UserName` to the certificate credential returned by Windows `CredMarshalCredentialW` with `CertCredential`, and supply the PIN through the existing clear-text-password setter.
+The RSA certificate must be in the current user's `MY` store and backed by the Microsoft Smart Card Key Storage Provider.
+The private key stays on the native card; no key export or new key-supply API is used.
+
+Smart-card sign-in requires CredSSP and Kerberos, with no TLS-only or standard-security fallback.
+Missing PINs, unavailable certificates, and unsupported key providers fail explicitly.
+RD Gateway credentials must be supplied separately; the PIN is never reused as a gateway password.
+`RedirectSmartCards` controls redirection independently of initial sign-in.
+
+`AdvancedSettings.AuthenticationType` reports the successful connection's authentication: `0` for neither certificate nor Kerberos, `1` for TLS certificate authentication, `2` for Kerberos, and `3` for both.
+It resets when a connection starts, reconnects, or stops; requesting Kerberos alone does not set the result.
+
 ## Registration
 
 Register a bitness-matching build with:
@@ -78,6 +215,9 @@ The class is registered with `ThreadingModel=Apartment`. It does not overwrite M
 registrations or register a synthetic type library. The public MSTSCLib library identifier is
 `{8C11EFA1-92C3-11D1-BC1E-00C04FA31489}`, version `1.0`; this crate preserves its published DISPIDs
 for the Automation members it implements without claiming to provide that typelib.
+`IDispatch::GetTypeInfo` and `IProvideClassInfo::GetClassInfo` therefore return `E_NOTIMPL`.
+Callers that bind by name through `GetIDsOfNames`, such as VBScript, JScript, `Type.InvokeMember`, and C# `dynamic`, reach every published member.
+Callers that discover members only from type information, such as the PowerShell COM adapter, cannot enumerate them.
 
 ### Modern Remote Desktop Client facade
 
@@ -89,7 +229,10 @@ The facade maps `Connect`, `Disconnect`, `Reconnect`, and `UpdateSessionDisplayS
 
 `Settings` returns an `IRemoteDesktopClientSettings` object that keeps its control alive.
 `ApplySettings`, `RetrieveSettings`, `GetRdpProperty`, and `SetRdpProperty` map full address, account, dimensions, color depth, clipboard, CredSSP, compression, administrative session, load-balance, audio quality, scale, and RemoteApp settings into the existing connection configuration.
+They also map these `.rdp` keys onto the matching control settings: `use multimon`, `selectedmonitors`, `smart sizing`, `redirectsmartcards`, `redirectlocation`, `keyboardhook`, `autoreconnection enabled`, `autoreconnect max retries`, `connection type`, `authentication level`, and `devicescalefactor`.
+`networkautodetect` and `bandwidthautodetect` accept only `1`, because IronRDP always takes part in network detection; `span monitors` and `promptcredentialonce` accept only `0`.
 Unmapped properties return `E_NOTIMPL` instead of reporting a setting that cannot affect the connection.
+`ApplySettings` also verifies signed `.rdp` files and classifies their publisher; see [Signed `.rdp` files](#signed-rdp-files).
 Settings remain mutable only while disconnected.
 Clear-text passwords, encrypted passwords, gateway credentials, access tokens, and RDCleanPath tokens return `E_ACCESSDENIED` and are never retained or returned.
 
@@ -99,13 +242,16 @@ Microsoft's deprecated `RemoteActionSnap` value remains a successful no-op, matc
 JPEG and BMP snapshots return `E_INVALIDARG`.
 Snapshot RGB data is capped at 16 MiB before encoding.
 
-`attachEvent` and `detachEvent` retain and release `IDispatch` callbacks for `OnConnecting`, `OnConnected`, `OnLoginCompleted`, `OnDisconnected`, `OnAutoReconnecting`, `OnAutoReconnected`, `OnDialogDisplaying`, `OnDialogDismissed`, and `OnRemoteDesktopSizeChanged`.
+`attachEvent` and `detachEvent` retain and release `IDispatch` callbacks for `OnConnecting`, `OnConnected`, `OnLoginCompleted`, `OnDisconnected`, `OnAutoReconnecting`, `OnAutoReconnected`, `OnDialogDisplaying`, `OnDialogDismissed`, `OnRemoteDesktopSizeChanged`, `OnNetworkStatusChanged`, and `OnKeyCombinationPressed`.
+`OnNetworkStatusChanged(qualityLevel, bandwidth, rtt)` carries the same values as the classic event below.
+`OnKeyCombinationPressed(0)` reports the connection-bar pull-down, as mstscax's facade does.
 Other event names return `E_INVALIDARG` until IronRDP has an equivalent event source.
+`OnStatusChanged` needs connection-stage notifications and mstscax's localized status text, `OnAdminMessageReceived` needs RD Gateway service messages, which IronRDP's gateway client decodes but does not forward, and `OnTouchPointerCursorMoved` needs the unimplemented touch pointer.
 Callbacks run on the creating apartment with the documented modern argument order, and detaching one registration does not affect duplicate registrations.
 
 `TouchPointer` returns `E_NOTIMPL` and a null interface because Microsoft's touch-pointer feature translates local touch into remote mouse input, while IronRDP's existing touch path sends native [MS-RDPEI] contacts.
 `IMsRdpClientNonScriptable8::StartWorkspaceExtension` remains unavailable because [MS-RDWR] requires a separate HTTPS workspace service, returned `.rdp` resource validation, and reconnect orchestration.
-Claims tokens, `CTSPropertySet`, debugger access, and `IMsRdpClientShell` remain outside the public compatibility surface.
+Claims tokens, `CTSPropertySet`, and debugger access remain outside the public compatibility surface.
 The separate `IMsRdpClient9::attachEvent` and `detachEvent` members also remain explicit `E_NOTIMPL` failures because their callback contract is not the modern facade contract.
 
 [MS-RDPEI]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpei/
@@ -132,7 +278,8 @@ During local OLE-layout diagnosis, `Renderer::SetObjectRectsChanged`,
 an existing retained-frame repaint from the first newly accepted remote frame after a layout change.
 Unsupported `IMsRdpClientAdvancedSettings` calls are recorded as
 `E_NOTIMPL:AdvancedSettings::slot_<n>` so a host trace can be mapped directly to the documented
-raw-vtable slot before a setting is implemented.
+raw-vtable slot before a setting is implemented. Calls to slots that mstscax keeps as deprecated
+no-ops are recorded as `S_FALSE:AdvancedSettings::slot_<n>`.
 
 ### Native mstsc credential bridge
 
@@ -252,22 +399,21 @@ the controls are absent for generic OLE hosts.
 
 ## Implemented Automation surface
 
-The `IDispatch` implementation supports these classic MSTSCLib DISPIDs:
+The control's `IDispatch` serves every member of the published `IMsRdpClient10` dual interface, which includes the earlier `IMsTscAx` and `IMsRdpClient` through `IMsRdpClient9` members.
+The objects returned by `AdvancedSettings` through `AdvancedSettings9`, `SecuredSettings` through `SecuredSettings3`, `TransportSettings` through `TransportSettings4`, and `RemoteProgram` through `RemoteProgram3` serve the members of `IMsRdpClientAdvancedSettings8`, `IMsRdpClientSecuredSettings2`, `IMsRdpClientTransportSettings4`, and `ITSRemoteProgram3` the same way.
+Each member keeps its published name, DISPID, parameter names, and Automation types, and `Invoke` calls the same vtable function an early-bound caller reaches.
+A member therefore behaves identically through either path: a setting IronRDP backs reads and writes its value, and a member without an IronRDP mapping returns the same explicit failure, typically `E_NOTIMPL`, that its raw interface returns.
+The raw behavior of each member is described under [Raw client interfaces](#raw-client-interfaces) and the sections that follow.
 
-| Member | DISPID | Support |
-| --- | ---: | --- |
-| `Server`, `Domain`, `UserName` | 1, 2, 3 | Read/write connection settings |
-| `DisconnectedText`, `ConnectingText`, `Connected` | 4, 5, 6 | Read-only lifecycle values |
-| `DesktopWidth`, `DesktopHeight`, `StartConnected` | 12, 13, 16 | Read/write settings |
-| `HorizontalScrollBarVisible`, `VerticalScrollBarVisible` | 17, 18 | Read-only; always disabled |
-| `FullScreenTitle` | 19 | Write-only retained presentation title |
-| `CipherStrength`, `SecuredSettingsEnabled` | 20, 22 | Read-only supported client capabilities |
-| `Version` | 21 | Read-only IronRDP version string |
-| `Connect`, `Disconnect` | 30, 31 | Starts/stops the IronRDP client worker |
-| `ColorDepth` | 100 | Read/write; accepts only 16 or 32; defaults to 32-bit |
-| `ExtendedDisconnectReason` | 103 | Read-only; no additional reason until the worker provides one |
-| `FullScreen` | 104 | Read/write presentation state for embedded hosts; native `mstsc.exe` fullscreen entry is explicitly unsupported |
-| `ConnectedStatusText` | 201 | Read/write connection-status text |
+`GetIDsOfNames` matches member and parameter names case-insensitively.
+`Invoke` coerces each argument to the published type with `VariantChangeType`, so a script integer or numeric string satisfies a `long` property; an argument that cannot be coerced fails with `DISP_E_TYPEMISMATCH` and reports its index through `puArgErr`.
+Named arguments, including `DISPID_PROPERTYPUT`, follow the standard Automation binding rules.
+Results use the published type: for example, `Connected` returns `VT_I2`, `StartConnected` returns `VT_I4`, and each settings property returns its settings object as `VT_DISPATCH`.
+When the called member fails and the caller supplies an `EXCEPINFO`, `Invoke` returns `DISP_E_EXCEPTION` with the member's `HRESULT` in `scode`, its description, and the `IronRDP.ActiveX` source, as `ITypeInfo::Invoke` does; without an `EXCEPINFO`, it returns the member's `HRESULT` directly.
+
+The modern facade shares the control's `IDispatch`.
+The names `Settings`, `Actions`, `TouchPointer`, `Reconnect`, `DeleteSavedCredentials`, `UpdateSessionDisplaySettings`, `attachEvent`, and `detachEvent` resolve to the `IRemoteDesktopClient` DISPIDs 710, 711, 712, and 703 through 707.
+The MSTSCLib members with those names remain reachable by their published DISPIDs: `IMsRdpClient8::Reconnect` is DISPID 702 called with two arguments, while DISPID 702 without arguments is the modern `Disconnect`.
 
 `IronRdpPassword` is an IronRDP-specific write-only Automation property used to supply the password
 alongside the public `IMsTscSecuredSettings` raw interface. Reading it fails rather than returning a
@@ -275,7 +421,7 @@ secret.
 
 ### `IMsRdpClient8::SendRemoteAction`
 
-`SendRemoteAction` is supported only for an active session and translates the documented `RemoteSessionActionType` shell actions into the corresponding complete RDP scancode shortcut.
+`SendRemoteAction` translates the documented `RemoteSessionActionType` shell actions into complete RDP scancode shortcuts for an active session.
 It does not use a local keyboard hook, so these actions are sent to the remote session regardless of host focus.
 IronRDP sends each key press and release as a Fast-Path keyboard event as specified by [MS-RDPBCGR 2.2.8.1.2.2.1].
 Held modifiers and shortcut keys are released before the action, then restored within the same transaction.
@@ -289,10 +435,10 @@ Held modifiers and shortcut keys are released before the action, then restored w
 | `RemoteSessionActionActionCenter` | 5 | `Win+A` |
 | `RemoteSessionActionTaskManager` | 6 | `Ctrl+Shift+Esc` |
 
-`RemoteSessionActionSnap` (2) is deprecated by Microsoft and returns `E_NOTIMPL`.
+`RemoteSessionActionSnap` (2) is deprecated and returns `S_OK` without sending input, even while disconnected, matching mstscax.
 
 Unknown action values return `E_INVALIDARG`.
-An inactive session returns `E_UNEXPECTED`.
+Other supported actions return `E_UNEXPECTED` while disconnected.
 `RemoteSessionActionType` contains remote shell UI actions only; it does not include session shutdown, reconnect, or other lifecycle requests.
 
 [RemoteSessionActionType]: https://learn.microsoft.com/windows/win32/termserv/remotesessionactiontype
@@ -333,13 +479,13 @@ A source-level audit of RDM's Windows RDP host covers these ActiveX contracts:
 | Legacy RDP 6.1 through 11 host selection | The six published `MsRdpClient*NotSafeForScripting` class identifiers are accepted by `DllGetClassObject` and preserve their requested `IPersist` class identity. They are explicit backend aliases, not global COM registrations. |
 | WinForms `AxHost` lifecycle | Windowed OLE activation, focus, sizing, the inherited `IMsRdpClient` through `IMsRdpClient10` raw interfaces, and the RDM virtual channels `RDMJump`, `RDMLog`, and `RDMCmd` are supported. |
 | Connection configuration | Server, account, desktop, color, smart-sizing, keyboard, display update, gateway, audio and quality policy, clipboard, default-printer redirection, CredSSP, administrative session, load-balance routing token, client-device name, RemoteApp, and backing `ConfigBuilder` settings are mapped where IronRDP provides the same behavior. |
-| Events | Connecting, connected, login-complete, disconnect, fatal-error, fullscreen-leave, virtual-channel, resize, writable confirm-close, and worker-backed warning and auto-reconnect events are delivered on the creating apartment. |
-| Optional RDM interfaces | `IMsRdpDriveCollection` exposes Windows logical volumes for static filesystem redirection. `IMsRdpCameraRedirConfigCollection` exposes connected Windows camera metadata and offline configurations, but camera stream redirection remains unavailable. Non-filesystem device, monitor, and preferred-redirection capabilities remain unavailable. |
+| Events | Connecting, connected, login-complete, disconnect, fatal-error, fullscreen-leave, virtual-channel, resize, writable confirm-close, logon-error, network-status, RemoteApp display, container-minimize, and worker-backed warning and auto-reconnect events are delivered on the creating apartment. |
+| Optional RDM interfaces | `IMsRdpDriveCollection` exposes Windows logical volumes for static filesystem redirection. `IMsRdpCameraRedirConfigCollection` exposes connected Windows camera metadata and offline configurations and selects the cameras redirected over MS-RDPECAM. Non-filesystem device, monitor, and preferred-redirection capabilities remain unavailable. |
 | Smartcard redirection | `IMsRdpClientAdvancedSettings::RedirectSmartCards` enables WinSCard RDPDR smartcard redirection (smartcard-only sessions are valid without redirected drives). |
 | Printer redirection | `IMsRdpClientAdvancedSettings::RedirectPrinters` redirects the current user's default Windows printer through RDPDR when the remote server has the same printer driver. |
 
-The audit also identified unsupported `AdvancedSettings` members: plug-in DLL loading, idle policy, port and generic-device redirection, persistent bitmap caching, video policy, PCB, super-pan, and security-layer negotiation.
-Their audited vtable slots use published ABI signatures, initialize getter outputs, and return `E_NOTIMPL`; the control does not report success for settings that cannot affect the connection.
+The audit also identified unsupported `AdvancedSettings` members: plug-in DLL loading, port and generic-device redirection, video policy, PCB, super-pan, and security-layer negotiation.
+Their audited vtable slots use published ABI signatures, initialize getter outputs, and return `E_NOTIMPL`; the control does not report success for settings that cannot affect the connection. The exception is the deprecated members that mstscax answers with `S_FALSE` (see [AdvancedSettings compatibility](#advancedsettings-compatibility-slots)), where IronRDP returns the same `S_FALSE`.
 `IMsRdpClientNonScriptable8::StartWorkspaceExtension` independently returns `E_NOTIMPL` because IronRDP does not implement Microsoft workspace extensions.
 
 ### Default-printer redirection
@@ -368,7 +514,9 @@ COM sink from its background thread. Implemented event DISPIDs are `OnConnecting
 `OnRequestLeaveFullScreen`, `OnFatalError`, `OnAuthenticationWarningDisplayed`,
 `OnAuthenticationWarningDismissed`,
 `OnRemoteDesktopSizeChange`, `OnConnectionBarPullDown`, `OnConfirmClose`,
-`OnAutoReconnecting`, `OnAutoReconnecting2`, and `OnAutoReconnected`. `IMsRdpClient::RequestClose` raises
+`OnAutoReconnecting`, `OnAutoReconnecting2`, `OnAutoReconnected`, `OnRequestContainerMinimize`, `OnLogonError`,
+`OnUserNameAcquired`, `OnNetworkStatusChanged`, `OnRemoteProgramDisplayed`, `OnRemoteWindowDisplayed`,
+`OnIdleTimeoutNotification`, `OnFocusReleased`, and `OnMouseInputModeChanged`. `IMsRdpClient::RequestClose` raises
 `OnConfirmClose` synchronously on the creating apartment with its documented `VT_BOOL | VT_BYREF`
 argument. A sink can veto closing; the control then returns `controlCloseWaitForEvents` instead of
 `controlCloseCanProceed`. `OnConnected` follows completed IronRDP connection activation, and
@@ -388,6 +536,30 @@ A completed retry raises `OnAutoReconnected()` (`0x21`) only after post-reconnec
 traffic confirms the session is usable; a server ARC-status rejection clears the cookie and does
 not raise that success event. Display-size fallback reconnects deliberately start a new session
 without reusing the session-bound ARC cookie. Calling `Disconnect` also stops a pending retry.
+
+The remaining session events follow mstscax's triggers and argument types:
+
+| Event | When IronRDP raises it | Arguments |
+| --- | --- | --- |
+| `OnRequestContainerMinimize` (`0x0E`) | The connection-bar Minimize button is pressed while `ContainerHandledFullScreen` is set or the control is not full screen. The native mstsc shell is still minimized directly because mstsc does not handle the request. | none |
+| `OnLogonError(lError)` (`0x16`) | The server sends logon errors in a Save Session Info PDU. | `VT_I4`: the `LOGON_MSG_*` notification type when it is at least `0xFFFFFF00`, otherwise the raw notification data. |
+| `OnUserNameAcquired(bstrUserName)` (`0x18`) | The control's own credential prompt is accepted. Host-supplied credentials raise nothing. | `VT_BSTR`: the account name typed locally. |
+| `OnNetworkStatusChanged(qualityLevel, bandwidth, rtt)` (`0x20`) | The server sends a Network Characteristics Result. | `VT_UI4` quality 1 through 4 graded from the base RTT (below 100, 200, 300 ms, or worse; 0 before any RTT), `VT_I4` bandwidth in kbps, and `VT_I4` base RTT in ms. Unmeasured metrics are `-1`, and omitted metrics keep their last value. |
+| `OnRemoteProgramDisplayed(vbDisplayed, uDisplayInformation)` (`0x15`) | The first projected RemoteApp window becomes visible or the last one is hidden. | `rgvarg[0]` is `VT_BOOL` and `rgvarg[1]` is `VT_I4` `0`; IronRDP does not track the desktop-loaded state that sets `2`. |
+| `OnRemoteWindowDisplayed(vbDisplayed, hwnd, windowAttribute)` (`0x1D`) | A projected RemoteApp window becomes visible, is hidden, or is destroyed while visible. | `rgvarg[0]` is `VT_BOOL`, `rgvarg[1]` is the local proxy `HWND` truncated to `VT_UI4`, and `rgvarg[2]` is `VT_UI4` `remoteAppWindowDisplayed`; hidden windows report `0` for both. |
+
+mstscax fills both RemoteApp display events in parameter order instead of the Automation right-to-left order, so type-library-driven sinks see their arguments swapped; IronRDP reproduces those slots for hosts written against mstscax.
+Session teardown does not raise RemoteApp display events.
+Only `OnUserNameAcquired` carries text, and that text comes from the local prompt rather than the server.
+
+These classic events stay unraised because IronRDP has no matching source:
+
+| Event | mstscax source |
+| --- | --- |
+| `OnWarning` (`0x0B`) | Corruption of mstscax's legacy persistent bitmap cache. IronRDP's graphics-pipeline cache skips malformed entries without reporting them. |
+| `OnReceivedTSPublicKey` (`0x10`) | The server certificate in Standard RDP Security, which the control never negotiates. `NotifyTSPublicKey` therefore stays `E_NOTIMPL`. |
+| `OnServiceMessageReceived` (`0x1C`) | RD Gateway service messages, which IronRDP's gateway client decodes but does not forward. |
+| `OnDevicesButtonPressed` (`0x23`) | A Devices connection-bar button, which IronRDP does not provide. |
 
 Worker-to-apartment events are bounded to 64 pending entries.
 Frame updates within the pixel limit coalesce only with damage from the same generation and framebuffer dimensions, and only when their bounding rectangle contains no undamaged pixels; non-coalesced updates wait when entry or pixel capacity is exhausted.
@@ -411,11 +583,13 @@ unconfigured; an explicit non-2 value remains authoritative. `AuthenticationLeve
 to on-path attacks and is only appropriate for an isolated development or test endpoint. On an
 otherwise-invalid certificate, the control fires `OnAuthenticationWarningDisplayed` (DISPID 18),
 shows a synchronous host-owned warning, then fires `OnAuthenticationWarningDismissed` (DISPID 19).
-Continuing accepts only that exact certificate fingerprint for the connection; the optional
-**Remember** choice stores its SHA-256 fingerprint under the IronRDP-owned per-user key
-`HKCU\Software\Devolutions\IronRDP\ActiveX\TrustedCertificates`. `PublicMode` suppresses lookup of
-remembered exceptions. The control intentionally does not read or write Microsoft's `Terminal
-Server Client\Servers` registry values.
+Continuing accepts only that exact certificate fingerprint for the connection.
+For an untrusted issuer or a name mismatch, **Don't ask me again for connections to this computer** saves the leaf certificate's SHA-256 fingerprint as `CertHash` under `HKCU\Software\Microsoft\Terminal Server Client\Servers\<host>`.
+The exception applies to the host regardless of port.
+Static analysis suggests it is shared with Windows Remote Desktop Connection, but live interoperability has not been verified.
+The control also honors matching exceptions from its older IronRDP-specific store for those same validation errors.
+The control leaves `UsernameHint` under the same per-host key unchanged, because `ironrdp-session` reports login completion without the account that signed in.
+`PublicMode` neither looks up nor saves certificate exceptions.
 
 The warning is implemented with the operating system's `TaskDialogIndirect` UI when the host
 provides the Common Controls v6 entry point. Hosts without it reject the certificate rather than
@@ -431,7 +605,143 @@ credential, certificate, or remote-error details. A genuine terminal connection 
 existing `OnFatalError` and `OnDisconnected` events first, then shows a bounded generic failure
 dialog with no remote error text.
 
-RDPDR-style redirection warning UI remains unsupported: `ShowRedirectionWarningDialog`, printer/device/drive redirection warnings, and DirectX redirection continue to return `E_NOTIMPL`.
+### Redirection warning and publisher trust
+
+`IMsRdpClientNonScriptable3::ShowRedirectionWarningDialog` and the `IMsRdpClientNonScriptable4`
+`RedirectionWarningType`, `WarnAboutPrinterRedirection`, `LaunchedViaClientShellInterface`, and
+`PublisherCertificateChain` members are retained read/write settings that decide whether IronRDP
+asks for consent before starting a worker, following the Windows client's rules:
+
+- No redirection warning appears unless `ShowRedirectionWarningDialog` is set (default off).
+- The warning lists the local resources the connection will actually redirect: drives, clipboard,
+  printers, serial and parallel ports, smart cards, WebAuthn, microphone, and cameras. Clipboard
+  and printers are listed only when `WarnAboutClipboardRedirection` and
+  `WarnAboutPrinterRedirection` are set. With nothing to list, no warning appears, except that a
+  session marked `LaunchedViaClientShellInterface` always asks unless its `RedirectionWarningType`
+  is `RedirectionWarningTypeThirdPartySigned`.
+- While the redirection warning is enabled it covers clipboard redirection, so the separate
+  clipboard prompt is not shown. The credential prompt is unchanged.
+- The wording follows `RedirectionWarningType` (0 through 5; other values return `E_INVALIDARG`).
+  When a publisher chain is set, the warning shows the leaf certificate's display name. It never
+  shows the endpoint, account, credentials, or remote details.
+- Cancelling leaves the control idle. If the TaskDialog UI is unavailable, the connection fails
+  closed.
+
+`PublisherCertificateChain` accepts `VT_EMPTY` to clear the chain, or a bare `VT_BYREF` whose
+pointer is a `PCCERT_CHAIN_CONTEXT` with exactly one simple chain whose first element has a
+certificate. The control keeps its own reference. The getter returns a new `VT_BYREF` reference
+that the caller must release with `CertFreeCertificateChain`, as with the Windows control. Other
+variant types and malformed chains return `E_INVALIDARG`.
+
+Members that IronRDP cannot honor accept only `VARIANT_FALSE`, read back `VARIANT_FALSE`, and return
+`E_NOTIMPL` for `VARIANT_TRUE`:
+
+| Member | Why only `VARIANT_FALSE` |
+| --- | --- |
+| `AllowCredentialSaving` | IronRDP's credential prompts never persist credentials. |
+| `TrustedZoneSite` | The Windows warning lets trusted-zone sites change per-device choices; IronRDP's warning has no per-device choices. |
+| `MarkRdpSettingsSecure` | Windows uses it only to pick gateway error descriptions that IronRDP does not produce. |
+| `DisableRemoteAppCapsCheck` | IronRDP always requires the server's RemoteApp capabilities. |
+| `WarnAboutDirectXRedirection` | IronRDP has no DirectX redirection. |
+
+As in the Windows control, `WarnAboutPrinterRedirection`, `AllowCredentialSaving`,
+`DisableRemoteAppCapsCheck`, and `WarnAboutDirectXRedirection` return `E_FAIL` unless the control
+is disconnected; the other trust members can change at any time and apply to the next connection.
+
+### Signed `.rdp` files
+
+The modern `IRemoteDesktopClientSettings::ApplySettings` checks the `signscope` and `signature`
+records the way the Windows client does, and then sets the redirection-warning members above.
+
+What is signed:
+
+- The `signature` record is Base64 of a 12-byte header (version 1, certificate signature type 1,
+  signature flag, length) followed by a detached PKCS #7 SignedData.
+- The signed bytes are the UTF-16LE text of each `signscope` record, in scope order, written as
+  `name:type:value\r\n` with a lowercase name, then the `signscope` record itself, then a UTF-16
+  NUL.
+- Every setting from the Windows client's 48-entry sensitive list that is present must be in the
+  scope, and `full address` is mandatory. Other records may be added without breaking the signature.
+
+The signer certificate must carry the server-authentication, code-signing, or
+`1.3.6.1.4.1.311.54.1.1` RDP-signing EKU, be within its validity period, and build a current-user
+or local-machine chain that passes the Authenticode policy. Revocation is checked only when
+`RdpSignCertChainRevocationCheck` is 1 under `SOFTWARE\Microsoft\Terminal Server Client`.
+
+The file is classified as follows:
+
+| File | `RedirectionWarningType` | `ApplySettings` |
+| --- | --- | --- |
+| Unsigned, or a signature that cannot be decoded | `User` (3) | applied |
+| Signer certificate expired, or a signature without `signscope` | `Unsigned` (1) | applied unless `AllowUnsignedFiles` policy is 0 |
+| Untrusted root or other verification failure | `Unknown` (2) | applied unless `AllowUnsignedFiles` policy is 0 |
+| Valid signature | `ThirdPartySigned` (4), with its chain | applied unless `AllowSignedFiles` policy is 0 |
+| Valid signature whose leaf matches `TrustedCertThumbprints` | `Trusted` (5), with its chain | applied |
+| Changed signed settings, unsigned sensitive settings, wrong EKU, revoked certificate, revocation status unknown while revocation checking is on, or another certificate error | — | `E_ACCESSDENIED` |
+
+As in the Windows client, `AllowSignedFiles` also governs unsigned files (`User`).
+
+`TrustedCertThumbprints`, `AllowSignedFiles`, `AllowUnsignedFiles`, and
+`DisableSHA1CertThumbprints` are read from `Software\Policies\Microsoft\Windows NT\Terminal Services`
+under HKLM, then HKCU. Thumbprints are SHA-1 unless prefixed with `sha256:`, `sha384:`, or `sha512:`.
+
+After a successful `ApplySettings`, `ShowRedirectionWarningDialog` is enabled unless the publisher
+is trusted or the file sets `showpublisherwarningdialog:i:0`. The `signscope`, `signature`, and
+`showpublisherwarningdialog` records are not kept as connection settings. Binary (`b:`) records and
+lines that are not records are ignored after verification, as mstsc ignores them.
+
+IronRDP deliberately differs from the Windows client in one case. Windows treats only
+`NTE_BAD_SIGNATURE` as a changed file, but CNG-backed verification reports a signature mismatch as
+`STATUS_INVALID_SIGNATURE`. IronRDP treats both, and `CRYPT_E_HASH_VALUE`, as a changed file and
+rejects it, instead of downgrading it to an unverifiable publisher.
+
+### `IMsRdpClientShell`
+
+`IMsRdpClient5::MsRdpClientShell` returns one `IMsRdpClientShell` object per control. As in the
+Windows control, that object holds its own `.rdp` record list, independent of the control's
+connection settings.
+
+- `RdpFileContents` replaces or serializes that list. The contents must be non-empty and shorter
+  than 32,767 UTF-16 code units, otherwise the call returns `E_INVALIDARG`.
+- Records keep file order and are written back as lowercase `name:type:value` lines with CRLF
+  endings. A later duplicate replaces the value in place. `i:` values follow C `wcstol` rules and
+  saturate to 32 bits, and `b:` values and unparsed lines are preserved verbatim.
+- `GetRdpProperty` returns `VT_I4` or `VT_BSTR`. A missing or binary record returns `E_FAIL`.
+- `SetRdpProperty` stores integer-like and Boolean variants as 32-bit integers using OLE
+  conversion, so `VARIANT_TRUE` becomes `-1`, and stores `VT_BSTR` values as strings. Other types,
+  and strings or names containing line breaks or NUL, return `E_INVALIDARG`.
+- `IsRemoteProgramClientInstalled` returns `VARIANT_TRUE`, because IronRDP supports RemoteApp.
+- `ShowTrustedSitesManagementDialog` returns `S_FALSE` without UI, exactly like the Windows control.
+- `PublicMode` is retained object state that `Launch` applies.
+
+`Launch` deliberately differs from the Windows control. Windows writes the records to a temporary
+`.rdp` file and starts Microsoft's `mstsc.exe /Web /WebFileName:` in a separate process. IronRDP
+never starts another client; it applies the records to the control that owns the shell and
+connects that control in-process:
+
+1. A nonzero `DisableClientLaunchingFromActiveXControl` policy under
+   `Software\Policies\Microsoft\Windows NT\Terminal Services` (HKLM, then HKCU) returns
+   `E_ACCESSDENIED`, as in Windows. Serialized records of 32,767 or more UTF-16 code units return
+   `E_INVALIDARG`.
+2. The records go through `IRemoteDesktopClientSettings::ApplySettings`, so the
+   [signature check and publisher classification](#signed-rdp-files) run first. Only properties
+   that `ApplySettings` maps can be launched; others return `E_NOTIMPL`, and unparsed or binary
+   records return `E_INVALIDARG`. A blocked file returns
+   `E_ACCESSDENIED`, and a connected control returns `E_UNEXPECTED`; neither changes the control.
+3. Like `mstsc.exe /Web`, the control is then marked `LaunchedViaClientShellInterface`, so the
+   [redirection warning](#redirection-warning-and-publisher-trust) appears whenever
+   `ShowRedirectionWarningDialog` is set, unless the publisher is third-party signed. A shell
+   `PublicMode` of `VARIANT_TRUE` sets the control's `PublicMode`, which replaces `/Public`.
+   `/TrustedZone` has no equivalent, because `TrustedZoneSite` only affects per-device choices
+   that IronRDP's warning does not offer.
+4. The control then connects as `Connect` does, including staying idle without a password unless
+   `PromptForCredentials` is set.
+
+These changes to the control persist after `Launch`, as they do after `ApplySettings`. If the
+control has been destroyed while the host still holds the shell, `Launch` returns `E_UNEXPECTED`.
+
+The object supports early-bound calls and late-bound `IDispatch` calls using the published DISPIDs
+201 through 205, 211, and 212.
 
 Every independently returned COM child object, including settings objects, empty capability
 collections, clipboard capabilities, connection points, and OLE or connection enumerators, keeps
@@ -460,9 +770,11 @@ scaling and an optional complete physical size. Rotation and separate device sca
 than the standard `100` remain explicitly unsupported (`E_NOTIMPL`). `CipherStrength`,
 `FullScreen`, `RequestClose`, and status text provide compatible defaults. The control records only
 disconnect facts it owns: an explicit client disconnect uses the published
-`exDiscReasonAPIInitiatedDisconnect` extended reason, while safe connector-failure categories and
-server/session termination retain `exDiscReasonNoInfo` with a bounded, non-secret description from
-`GetErrorDescription`. It never forwards untrusted remote error text. BSTR outputs are allocated for
+`exDiscReasonAPIInitiatedDisconnect` extended reason.
+A server termination carrying an MS-RDPBCGR errorInfo code reports the remote-disconnect reason (`3`) and preserves the wire code as the extended reason, even when `ExtendedDisconnectReasonCode` does not name it.
+Safe connector-failure categories and unclassified server or session terminations retain `exDiscReasonNoInfo`.
+`GetErrorDescription` returns a bounded, non-secret description only for the last recorded reason pair, and the generic no-information text for any other pair.
+It never forwards untrusted remote error text. BSTR outputs are allocated for
 the caller and unsupported output members are cleared before returning `E_NOTIMPL`.
 
 `IOleInPlaceObject::SetObjectRects` applies both the local child window position and its OLE clip
@@ -571,15 +883,31 @@ applied to the next connection when explicitly set; otherwise the control preser
 default CredSSP-enabled security negotiation. Smart sizing fits the remote framebuffer to the
 ActiveX bounds while preserving its aspect ratio; when disabled, the renderer retains the
 framebuffer's native size. Both modes apply the extended `ZoomLevel` factor and repaint immediately
-after either setting changes. `RedirectDirectX` reports disabled and rejects attempts to enable it. `BandwidthDetection` and
-`ClientProtocolSpec` return `E_NOTIMPL` because IronRDP has no equivalent automatic-detection or
-client-protocol policy; their getter outputs are initialized before failure. Gateway settings are wired
+after either setting changes. `RedirectDirectX` reports disabled; its setter is a deprecated no-op (see
+[AdvancedSettings compatibility slots](#advancedsettings-compatibility-slots)). `BandwidthDetection`,
+`ClientProtocolSpec`, and `VideoPlaybackMode` follow mstscax but do not change the connection:
+IronRDP always advertises network characteristics detection, always runs the full protocol, and always
+leaves video decoding and rendering to the server because the control has no video redirection channel.
+`ClientProtocolSpec` accepts and reports back any value and defaults to `0`.
+`VideoPlaybackMode` accepts `0`–`2`, returns `E_INVALIDARG` otherwise, and defaults to `1`.
+`BandwidthDetection` accepts any value, but reading it fails with `0x8345000A`, as it does in mstscax.
+Like other connection settings, all three return `E_FAIL` once a connection starts. Gateway settings are wired
 to IronRDP's MS-TSGU gateway transport. `GatewayUsageMethod` accepts direct,
 explicit-gateway, and detect modes; detect selects an explicitly configured gateway eagerly because
-IronRDP cannot yet retry through a gateway after a direct connection fails. Gateway credentials can
-use the RDP credentials or configured gateway user credentials. Profile, prompt, smart-card,
-logged-on-user, and system-default gateway-policy modes return `E_NOTIMPL` rather than silently
-changing authentication or routing behavior. Every remaining setting is an explicit
+IronRDP cannot yet retry through a gateway after a direct connection fails.
+`GatewayCredsSource` signs in with `TSC_PROXY_CREDS_MODE_USERPASS` (0, the default) or `TSC_PROXY_CREDS_MODE_SMARTCARD` (1).
+mstscax defaults to `TSC_PROXY_CREDS_MODE_ANY` (4) instead; IronRDP keeps password authentication as its default.
+In password mode, a non-empty `GatewayPassword` signs in with `GatewayDomain\GatewayUsername`.
+Without one, `GatewayCredSharing` (default 1) reuses the RDP credentials, and 0 shows a gateway credential prompt; cancelling it does not connect.
+`GatewayCredSharing` accepts only 0 and 1.
+Smart-card mode shows a Windows smart-card prompt, then signs in with the selected certificate's UPN and PIN through the Windows smart-card provider.
+Kerberos finds the KDC for the user's realm from `SSPI_KDC_URL_<REALM>` or `SSPI_KDC_URL`, then the Windows Kerberos domain registry, then DNS SRV records; a gateway KDC proxy is not supported.
+`GatewayCredsSource` stores every mstscax value from 0 through 6; larger values return `E_INVALIDARG`.
+`TSC_PROXY_CREDS_MODE_ANY` (4) uses explicit or shared credentials like password mode; otherwise its prompt offers every Windows credential provider, so the user can sign in with a password or a smart card.
+Sources 2, 3, 5 and 6 fail the connection with `E_NOTIMPL`; 5 needs `GatewayEncryptedAuthCookie`, which is not supported.
+`GatewayProfileUsageMethod` stores 0 and 1 like mstscax, but IronRDP reads no gateway profile and always uses the explicit gateway settings.
+`GatewayUserSelectedCredsSource`, `GatewayEncryptedAuthCookie`, its size, and the system-default gateway-policy mode return `E_NOTIMPL` rather than silently changing authentication or routing behavior.
+Every remaining setting is an explicit
 `TODO(activex)` stub and returns `E_NOTIMPL`; it must not be treated as enabled.
 `EnableMouse` now gates renderer mouse movement, buttons, and wheel forwarding while retaining
 keyboard forwarding.
@@ -593,21 +921,129 @@ The worker receives the selected drive IDs plus a bounded A-through-Z logical-vo
 Connected `IMsRdpDrive::RedirectionState` changes use the same RDPDR announce/remove path, while connecting and stopping states reject mutation.
 These updates follow [MS-RDPEFS sections 3.2.5.1.9 and 3.2.5.2.2], including the requirement to announce only new devices and remove disconnected devices before reusing their IDs.
 `RedirectDynamicDevices` reports disabled and rejects enablement because generic Plug and Play devices have no IronRDP backend.
-`IMsRdpDeviceCollection` is therefore retained as an empty collection whose rescan operation returns `E_NOTIMPL`.
-Printer, serial, and parallel-port redirection remain unsupported; smartcard redirection remains independent of drive selection.
-`IMsRdpPreferredRedirectionInfo::UseRedirectionServerName` likewise reports disabled and rejects
-enabling it because IronRDP does not currently consume load-balancing redirection names. Remote
-actions also return `E_NOTIMPL` until an IronRDP session-operation mapping exists.
-`EnableWindowsKey` likewise controls left/right Windows-key fast-path forwarding. A key-up that
-matches a key forwarded before the setting changed is preserved so the remote modifier state cannot
-become stuck.
-`KeyboardHookMode` accepts only the public values `0` (local), `1` (remote), and `2` (remote only
-while full screen). It applies that policy to Windows-key forwarding in the renderer; invalid values
-return `E_INVALIDARG`.
+`IMsRdpDeviceCollection` enumerates local USB devices and exposes their instance IDs, available product names, and redirection selections.
+`RescanDevices` preserves known selections and applies its Boolean argument to newly discovered devices.
+AdvancedSettings `RedirectDevices` selects or clears the current USB catalog.
+Selections configure the next URBDRC connection; live changes and rescans return `E_NOTIMPL`.
+Native USB safety exclusions still apply, and redirection requires a compatible WinUSB or TSUSB driver.
+Missing product names return `E_NOTIMPL` rather than invented device descriptions.
+Driver claims and remote USB access require hardware validation.
+`RedirectPorts` enables serial and parallel-port redirection; smartcard redirection remains independent of drive selection.
+`IMsRdpPreferredRedirectionInfo::UseRedirectionServerName` selects the server-provided name rather than its IP address when following load-balancing redirection.
+`EnableWindowsKey` controls left/right Windows-key fast-path forwarding.
+A key-up matching a key forwarded before the setting changed is preserved so the remote modifier state cannot become stuck.
+`KeyboardHookMode` accepts only the public values `0` (local), `1` (remote), and `2` (remote only while full screen); invalid values return `E_INVALIDARG`.
+The low-level hook stays installed while the renderer has focus so routing changes take effect without waiting for a focus change.
+It forwards new Windows-key presses only from a focused renderer in the foreground window when the policy routes them remotely.
+Losing focus removes the hook and releases held remote keys, so local dialogs retain local Windows-key shortcuts.
+In the desktop renderer, typematic repeats, including repeats Windows coalesces into one message, reach the server as key presses without intermediate releases.
+
+#### Keyboard hotkeys and input policy
+
+The renderer translates the `IMsRdpClientAdvancedSettings` hotkeys before key input reaches the
+session. Each property holds a virtual-key code with the mstscax default, and the hotkey's own key
+press and release never reach the server:
+
+| Property | Default | Combination | Effect |
+| --- | --- | --- | --- |
+| `HotKeyFullScreen` | `VK_CANCEL` | Ctrl+Alt+key | Toggles full screen, or raises `OnRequestGoFullScreen`/`OnRequestLeaveFullScreen` under `ContainerHandledFullScreen` |
+| `HotKeyCtrlAltDel` | `VK_END` | Ctrl+Alt+key | Sends Delete while Ctrl+Alt stay down |
+| `HotKeyCtrlEsc` | `VK_HOME` | Alt+key | Releases Alt and sends Ctrl+Esc |
+| `HotKeyAltEsc` | `VK_INSERT` | Alt+key, without Ctrl | Sends Alt+Esc |
+| `HotKeyAltTab` | `VK_PRIOR` | Alt+key | Sends Alt+Tab |
+| `HotKeyAltShiftTab` | `VK_NEXT` | Alt+key | Sends Alt+Shift+Tab |
+| `HotKeyAltSpace` | `VK_DELETE` | Alt+key | Sends Alt+Space |
+| `HotKeyFocusReleaseLeft`/`Right` | `VK_LEFT`/`VK_RIGHT` | Ctrl+Alt+key | Raises `OnFocusReleased(-1)`/`OnFocusReleased(1)` |
+
+Ctrl+Alt+End and the Alt replacements respond only to the navigation-cluster key, not its numeric
+keypad twin. Ctrl+Alt+keypad Minus sends Alt+Print Screen and Ctrl+Alt+keypad Plus sends Print
+Screen. `Pause` also toggles full screen while `HotKeyFullScreen` keeps its `VK_CANCEL` default.
+mstscax turns the Alt replacements off while its low-level keyboard hook sends the real Alt combinations.
+IronRDP's hook captures only Windows keys, so the Alt replacements work in every `KeyboardHookMode`.
+Ctrl+Alt+Home is reserved for the connection bar and precedes the configurable hotkeys, as in mstscax.
+The shortcut matches the Home virtual key regardless of the extended-key flag.
+In a connected full-screen session it focuses the built-in bar, which stays visible while it has keyboard focus, or, when `DisplayConnectionBar` is false, raises `OnConnectionBarPullDown` for a host-owned bar.
+Home's repeats and release do not reach the server, even after Ctrl or Alt is released; the next fresh Home press is forwarded normally.
+The hotkey properties and `AcceleratorPassthrough` accept any value while disconnected and return
+`E_FAIL` once a connection starts, as in mstscax.
+
+`allowBackgroundInput` defaults to 0: keyboard and pointer messages delivered to an unfocused renderer are ignored.
+Setting it to 1 or -1 accepts host-delivered input without installing a global input hook; other values return `E_INVALIDARG`.
+Mouse clicks still focus the renderer.
+Focus loss or disabling background input while unfocused releases held keys and buttons.
+
+The MsRdpEx extended properties `KeyboardHookToggleShortcutEnabled` (`VT_BOOL`, default false) and `KeyboardHookToggleShortcutKey` (`VT_BSTR`, default `"Space"`) enable Ctrl+Alt+key to switch `KeyboardHookMode` from 0 to 1, or from 1 or 2 to 0.
+As in [MsRdpEx], the shortcut also reaches the remote session, responds to repeated `WM_KEYDOWN` messages, and is not restricted to fullscreen.
+Key names are case-insensitive and use MsRdpEx's mapped key names, including letters, digits, F1 through F12, `Space`, navigation keys, punctuation, and numeric-keypad keys.
+Unmapped names, including `None`, `PrintScreen`, and `NumPad_Enter`, return `E_INVALIDARG` rather than silently disabling the shortcut.
+The toggle changes the control's existing keyboard-redirection policy; it does not install a low-level keyboard hook.
+
+[MsRdpEx]: https://github.com/Devolutions/MsRdpEx/blob/5b601f2f6d75a3cf81cf79ee1882ff88d0246aa1/dll/ApiHooks.cpp
+
+The up and down focus-release hotkeys (Ctrl+Alt+Up and Ctrl+Alt+Down, `OnFocusReleased(2)` and
+`OnFocusReleased(-2)`) use their mstscax defaults; mstscax places their accessors past the
+`IMsRdpClientAdvancedSettings8` members, outside the published type library, and the control keeps
+the published vtable length.
+
+Like mstscax, the control raises `OnFocusReleased` only after the host sets the extended property
+`AllowAxToContainerEvents` to true; until then the focus-release keys reach the session. The control
+does not move focus itself: the container chooses where focus goes when it handles the event.
+
+`AcceleratorPassthrough` (default true) keeps Alt key messages (`WM_SYSKEYDOWN`, `WM_SYSKEYUP`,
+`WM_SYSCHAR`) out of `IOleInPlaceActiveObject::TranslateAccelerator`, so they reach the session
+instead of the container's accelerators. Setting it to false offers them to the container first.
+
+`IMsRdpExtendedSettings` accepts these `VT_BOOL` input properties:
+
+- `AllowAxToContainerEvents` (default false) enables the focus-release hotkeys and `OnFocusReleased`.
+- `DisableFullScreenHotkey` (default false) turns off the full-screen hotkey.
+- `AllowSasSequenceTransmission` (default true) enables the Ctrl+Alt+End translation.
+- `IgnoreClientSideMouseInput` (default false) stops local mouse movement, buttons and wheel from
+  reaching the session.
+- `AllowRelativeMouseMode` (default false) lets Ctrl+Alt+\ switch the mouse to relative pointer
+  events ([MS-RDPBCGR] 2.2.8.1.2.2.7 `TS_FP_RELPOINTER_EVENT`). Set before connecting, it also
+  advertises `RNS_UD_CS_RELATIVE_MOUSE_INPUT` in Client Core Data. Entering and leaving relative input during a
+  session raise `OnMouseInputModeChanged` (DISPID 26). mstscax raises it for an undocumented server mode PDU
+  that IronRDP does not decode. The switch works only while connected
+  to a full desktop whose server advertises `INPUT_FLAG_MOUSE_RELATIVE`; otherwise the key reaches the
+  session. While relative input is on, the control reads raw mouse input, hides and confines the
+  cursor to the renderer, and sends motion and button changes as relative events and the wheel as
+  ordinary wheel events. Ctrl+Alt+\ again, focus loss, a reactivation without server support, or
+  clearing the property ends it, releases buttons held through relative input, and restores the
+  cursor where it was.
+- `IgnoreServerGeneratedMouseMoves` (default false) suppresses server pointer-position updates when true.
+  Otherwise, updates move the Windows pointer only while the session is foreground and the pointer is over its visible remote viewport.
+  Positions outside that viewport, including zoom-cropped areas, are ignored.
+  Relative mouse capture also suppresses these absolute moves.
+
+Settings without an IronRDP effect accept only the value that matches IronRDP's behavior and return
+`E_NOTIMPL` otherwise:
+
+- `DisableCtrlAltDel` reads true: the Client Info PDU always sets `INFO_DISABLECTRLALTDEL`.
+- `DoubleClickDetect` reads false: the Client Info PDU never sets `INFO_DOUBLECLICKDETECT`.
+- `SasSequence` reads `0xAA03` (`RNS_US_SAS_DEL_ALT_CTRL`), the sequence the Ctrl+Alt+End hotkey sends.
+- `RelativeMouseMode` reads false. In mstscax it accepts a server-requested switch through an
+  undocumented input-mode PDU that IronRDP does not decode; use `AllowRelativeMouseMode` instead.
+
+`EnableSuperPan` enables edge panning of an oversized fullscreen desktop without smart sizing.
+Outward raw mouse motion at a renderer edge scrolls that axis by the motion delta times `SuperPanAccelerationFactor`; motion that would cross the desktop boundary is ignored.
+The factor defaults to 1, rejects 0 with `E_INVALIDARG`, and caps values above 50 like mstscax.
+Rendering, damage rectangles, and pointer coordinates share the panned viewport.
+Panning pauses outside fullscreen, while smart sizing or relative mouse input is active, and for RemoteApp or multimonitor sessions.
+Enabling it while RemoteApp or multimonitor mode is configured returns `E_NOTIMPL`; invalid `VARIANT_BOOL` values return `E_INVALIDARG`.
+Raw mouse registration is limited to the focused, visible, connected renderer and is released on focus loss, input cancellation, disconnection, and renderer destruction.
+Existing host registrations are restored unless another component has taken ownership.
+
+mstscax's `put_InputAllowed` belongs to a private interface outside the published type library,
+so the control does not expose it.
+
+[MS-RDPBCGR]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/
 `PerformanceFlags` configures the next Client Info PDU with the documented wallpaper, animation,
 theme, cursor, font-smoothing, and desktop-composition bitmask. Unknown bits return `E_INVALIDARG`.
 `NetworkConnectionType` maps the documented modem through auto-detect values (`1`–`7`) into the
-next GCC Client Core Data block; out-of-range values return `E_INVALIDARG`.
+next GCC Client Core Data block; out-of-range values return `E_INVALIDARG`, and changes after a connection
+starts return `E_FAIL`. As in mstscax, the default is auto-detect (`7`), which asks the server to measure
+the connection.
 `KeyBoardLayoutStr` accepts an eight-digit hexadecimal keyboard-layout HKL and maps it into the
 next GCC Client Core Data block; malformed values return `E_INVALIDARG`.
 
@@ -620,12 +1056,64 @@ Cancelling keeps the control idle; accepted credentials remain only in the in-me
 configuration. `IMsRdpExtendedSettings`
 retains `ZoomLevel` values from 10 through 500, accepting the host's `VT_I4` or `VT_UI4` input and
 returning `VT_I4`. `ClientDeviceName` accepts up to 15 UTF-16 code units and configures the next
-IronRDP connection’s client name. `DisableUdpTransport=true` is accepted because the ActiveX host
-does not expose a UDP transport; attempting to enable UDP returns `E_NOTIMPL`. Other extended
-properties clear getter outputs before returning `E_NOTIMPL` rather than reporting ineffective
-success. The ActiveX renderer centers and scales the framebuffer by the retained zoom level,
+IronRDP connection’s client name.
+`DisableUdpTransport` defaults to true; set it to false before connecting to enable reliable UDP negotiation for direct, non-VMConnect sessions using enhanced RDP security.
+`UDPTransportConnected` reports false while disconnected or UDP is disabled, and returns `E_NOTIMPL` while connected with UDP enabled because the client does not publish live transport state.
+Other extended properties clear getter outputs before returning `E_NOTIMPL` rather than reporting ineffective success.
+The ActiveX renderer centers and scales the framebuffer by the retained zoom level,
 preserves aspect ratio during smart sizing, and translates pointer coordinates through the same
 viewport.
+
+For Hyper-V consoles, set AdvancedSettings `PCB` to the VM GUID for basic mode or append `;EnhancedMode=1` for enhanced mode, set `NegotiateSecurityLayer=false`, and leave CredSSP and TLS enabled.
+Both AdvancedSettings and NonScriptable3 share the security-layer setting.
+VMConnect defaults to port 2179 unless `RDPPort` overrides it and uses the current Windows identity when no password is supplied.
+Current-user VMConnect rejects explicit Kerberos or KDC proxy configuration because native SSPI does not consume those client settings.
+`EnableFrameBufferRedirection=true` enables shared framebuffers only for direct loopback VMConnect connections; other targets fail at connection setup.
+It defaults to false.
+An empty PCB clears VMConnect; non-VM GUID routing blobs and unknown suffixes return `E_INVALIDARG`.
+Disabling security-layer negotiation without a VMConnect PCB fails at connection setup rather than downgrading an ordinary RDP connection.
+
+`RestrictedLogon` enables Restricted Admin and `RedirectedAuthentication` enables Remote Credential Guard.
+They are mutually exclusive and require the client's existing strict TLS and CredSSP policies; initial authentication still requires explicit credentials.
+Enabling Remote Credential Guard disables automatic reconnect; attempts to re-enable reconnect while that mode is selected return `E_NOTIMPL`.
+`DisableCredentialsDelegation=true` requires one of these modes rather than silently delegating credentials.
+`KDCProxyName` selects `https://<host[:port]>/KdcProxy`; the MsRdpEx-compatible `KDCProxyURL` extension selects an explicit HTTPS URL.
+URLs cannot contain credentials, query strings, or fragments.
+IronRDP uses `KDCProxyURL` first, then `KDCProxyName`; `RDGIsKDCProxy=true` supplies the active RD Gateway's `/KdcProxy` endpoint only when neither explicit setting is present.
+This precedence is IronRDP's rule, not a claim of mstscax parity.
+COM proxy settings override the RPC Kerberos KDC endpoint without discarding its hostname.
+RPC requests preserve their credential-protection mode and UDP policy, but VMConnect and USB selection must be configured through COM.
+
+### AdvancedSettings compatibility slots
+
+These `IMsRdpClientAdvancedSettings` members follow the mstscax 10.0.26100 implementation of each
+vtable slot. Slot numbers count from the first member after `IDispatch`, matching the host-trace
+markers.
+
+| Slots | Member | IronRDP behavior |
+|---|---|---|
+| 14/15, 18/19, 20/21, 26/27 | `SmoothScroll`, `ShadowBitmap`, `TransportType`, `DedicatedTerminal` | Deprecated no-op: returns `S_FALSE` and ignores the value, as mstscax does. Getters write `0`. |
+| 54/55, 60/61, 62/63, 66, 67/68 | `orderDrawThreshold`, `ScaleBitmapCachesByBPP`, `NumBitmapCaches`, `PersistCacheDirectory`, `brushSupportLevel` | Deprecated no-op (`S_FALSE`). Getters write `0`. |
+| 71/72, 73/74 | `InputEventsAtOnce`, `maxEventCount` | Deprecated no-op (`S_FALSE`). Getters write `0`. |
+| 99/100, 101/102, 103/104 | `RdpdrLocalPrintingDocName`, `RdpdrClipCleanTempDirString`, `RdpdrClipPasteInfoString` | Deprecated no-op (`S_FALSE`). Getters write a null BSTR. |
+| 183 | `put_RedirectDirectX` | Deprecated no-op (`S_FALSE`). The getter (184) reports `VARIANT_FALSE`. |
+| 79/80 | `overallConnectionTimeout` | Seconds, default 900, settable from 0 through 600 (`E_INVALIDARG` otherwise); 0 disables the limit. The next connection is cancelled when it has not become an active session in time, with `OnDisconnected(264)`. mstscax starts the timer once the transport connects; IronRDP starts it with the connection attempt, so the timeout also covers name resolution and TCP connection. It applies to the initial connection, not to automatic reconnection. |
+| 81/82 | `singleConnectionTimeout` | Seconds, default 8, settable from 0 through 600; 0 leaves the operating system's connect timeout in place. Each address the server name resolves to gets this long to accept the TCP connection before the next address is tried. It applies to direct connections; RD Gateway and RDCleanPath connections keep the operating system's connect timeout. |
+| 77/78 | `shutdownTimeout` | `E_NOTIMPL`; the getter writes mstscax's default of 5. mstscax uses it only while `RequestClose` waits for the server to answer a Shutdown Request PDU. IronRDP's `RequestClose` raises `OnConfirmClose` without that exchange, and `Disconnect` closes immediately in both clients. |
+| 95/96 | `MinutesToIdleTimeout` | Minutes, default 0 (disabled), settable from 0 through 1440. While connected, the control checks once a minute and raises `OnIdleTimeoutNotification` (DISPID 13) once no keyboard, mouse, touch, pen, or RemoteApp input has been sent for that long; synthetic keepalive input does not count. As in mstscax, the notification is raised once and the session stays connected; setting the property again restarts the measurement and re-arms the notification. Idle time is not measured while the session reconnects automatically. |
+| 131 | `CanAutoReconnect` | `VARIANT_TRUE` while a session runs, `EnableAutoReconnect` is on, and the server has supplied an auto-reconnect cookie that has not been consumed. A null pointer returns `E_INVALIDARG`. |
+| 24/25 | `EncryptionEnabled` | IronRDP always encrypts the session. Nonzero values succeed; `0` returns `E_NOTIMPL`. The getter returns `1`. mstscax stores this value without using it. |
+| 38/39 | `MaximizeShell` | IronRDP always sets `INFO_MAXIMIZESHELL` in the Client Info PDU, mstscax's default. Nonzero values succeed; `0` returns `E_NOTIMPL`. The getter returns `1`. |
+| 158/159 | `AuthenticationServiceClass` | IronRDP always uses the `TERMSRV` Kerberos service class, mstscax's default. Setting `TERMSRV` (any case) succeeds and other values return `E_NOTIMPL`. The getter returns `TERMSRV`. |
+| 8, 9 | `IconFile`, `IconIndex` | `E_NOTIMPL`. mstscax applies them to its own full-screen container window, which IronRDP does not create. |
+| 7 | `PluginDlls` | Comma-separated DVC DLL paths, optionally suffixed with `:{CLSID}`; requires the same opt-in and local-path policy as [DVC COM plugins](#dvc-com-plugins). Static `VirtualChannelEntry` add-ins remain unsupported. |
+| 93/94 | `BitmapPersistence` | Enables the persistent graphics-pipeline bitmap cache for the next connection, the same setting as the `.rdp` key `bitmapcachepersistenable`. Any nonzero value turns it on and reads back as 1. Unlike mstscax, it defaults to 0, so no desktop pixels are written to disk unless the host asks. |
+| 2/3, 64/65 | `BitmapPeristence`, `CachePersistenceActive` | `E_NOTIMPL`. mstscax routes both, and slots 93/94, to one persistence flag. |
+| 56/57, 58/59, 122–125, 154/155 | `BitmapCacheSize`, `BitmapVirtualCacheSize`, `BitmapVirtualCache16BppSize`, `BitmapVirtualCache24BppSize`, `BitmapVirtualCache32BppSize` | `E_NOTIMPL`. |
+| 30/31, 91/92 | `EnableMouse`, `ConnectToServerConsole` | Implemented as described above, although mstscax makes them deprecated no-ops. |
+| 83–88, 184 | Keyboard type, subtype, function keys, `get_RedirectDirectX` | Implemented as described above, although mstscax returns `E_NOTIMPL`. |
+
+IronRDP's persistent cache is the graphics pipeline's cache import ([MS-RDPEGFX] 3.3.1.5), stored in mstsc's `CacheNNNN.bin` format. The legacy bitmap cache sizes have no IronRDP equivalent: the client advertises a revision 1 bitmap cache with no entries and decodes no drawing orders, so it supports neither the revision 2 and revision 3 bitmap caches nor the Persistent Key List PDU.
 
 ### Camera configuration
 
@@ -633,10 +1121,10 @@ viewport.
 Each configuration exposes the friendly name, symbolic link, instance ID, parent instance ID, connection state, and requested redirection state.
 Rescans preserve configuration identity and retain disconnected or explicitly added symbolic links with `DeviceExists` set to false.
 
-The collection is currently an enabling compatibility layer, not a camera redirection backend.
-The `ironrdp-rdpecam` crate provides bounded version 1 codecs and DVC state machines, but the ActiveX worker neither registers the RDPECAM channels nor provides a native camera capture backend.
-Attempts to enable `Redirected`, `RedirectByDefault`, or an enabled `AddConfig` entry therefore return `E_NOTIMPL`, and no camera is advertised or activated.
-Encoding policy can be read or changed before connecting, but has no effect until the native backend is available.
+The collection drives MS-RDPECAM camera redirection through the Media Foundation backend.
+`Redirected` and enabled `AddConfig` entries select cameras by symbolic link, `RedirectByDefault` also redirects cameras attached during the session, and disabling `Redirected` excludes a camera from that default.
+`EncodeVideo` and `EncodingQuality` control H.264 encoding for cameras that only produce raw frames.
+The policy is read when the connection starts.
 All collection mutations are rejected after connection settings are sealed.
 
 ### DVC COM plugins
@@ -650,6 +1138,13 @@ without that explicit opt-in, the property returns `E_NOTIMPL`. The BSTR value i
 list of at most 16 local absolute paths. Each path is canonicalized, must name a distinct existing
 `.dll`, rejects UNC paths, and can only be changed while disconnected. An empty value clears the
 configured list.
+
+AdvancedSettings `PluginDlls` accepts the same local absolute paths, separated by commas.
+A bare DLL must export `VirtualChannelGetInstance`; `dll:{CLSID}` calls that DLL's `DllGetClassObject` and class factory, never registry-based COM activation.
+Relative DLL names, UNC paths, malformed class IDs, and duplicate registrations are rejected.
+The loader supports up to 16 registrations and waits for plugin termination before reconnecting.
+`IMsRdpExInstance::SetWTSPluginObject` returns `E_NOTIMPL` and leaves the reference with its caller.
+Registry add-in discovery and static `VirtualChannelEntry` hosting are not implemented.
 
 The DVC loader owns each plugin's COM objects on dedicated worker threads and bridges channel data
 through IronRDP's `drdynvc` implementation. It does not grant remote code execution: the embedding
@@ -667,6 +1162,16 @@ connection setup begins: `IronRdpEnableTls`, `IronRdpAutoLogon`, `IronRdpDesktop
 security path. These properties are not persisted and do not expose credentials or certificate
 exceptions.
 
+Set `IronRdpHostReportsFailures=true` when the host shows connection failures itself, such as from `OnDisconnected` and `GetErrorDescription`.
+The control then skips its own failure dialog.
+The setting is off by default and takes effect at any time.
+
+A connection that does not reach the server reports the stock Windows Sockets reason in `OnDisconnected`: 516 for a refused or unreachable server, 264 for a timeout, 520 for a name that does not resolve, and 2308 for a connection closed by the server.
+A session cut off by the network reports the same reasons.
+These reasons have extended reason 0 and use fixed descriptions that omit the underlying error text.
+`OnFatalError` reports 0 for these failures, since its codes differ from disconnect reasons.
+Other connection and session errors report reason 0 with extended reason 0.
+
 Set `IronRdpRemoteProgramMode=true` and a nonempty `IronRdpRemoteApplicationProgram` while disconnected to launch one RemoteApp program.
 `IronRdpRemoteApplicationArgs` supplies optional arguments.
 The inherited `IMsRdpClient5::RemoteProgram`, `IMsRdpClient7::RemoteProgram2`, and `IMsRdpClient10::RemoteProgram3` getters expose the same RemoteApp state.
@@ -676,6 +1181,107 @@ Launch strings use MSTSCLib-compatible input limits: 259 UTF-16 code units for a
 Expansion parameters accept only canonical `VARIANT_FALSE` or `VARIANT_TRUE`.
 `OnRemoteProgramResult` reports the server Execute Result after a queued launch; a local post-queue failure reports the generic RAIL failure result.
 RemoteApp mode projects server-authoritative RAIL windows as top-level HWNDs and removes them when the server deletes them or the session ends.
+
+### mstscax extended property names
+
+The table lists every name the Windows control accepts through `IMsRdpExtendedSettings::Property`, and what IronRDP does with it.
+Names are case-insensitive.
+Numeric values accept mstscax's `VT_UI4` and, for scripting hosts, a non-negative `VT_I4`; getters return `VT_UI4`.
+Settings marked *before connecting* return `E_UNEXPECTED` once the connection starts.
+Apart from `ZoomLevel` and `ClientDeviceName`, these settings are not persisted with the control's saved state.
+A name IronRDP does not support returns `E_NOTIMPL`, and its getter clears the output first.
+
+| Name | IronRDP |
+| --- | --- |
+| `AudioPlaybackDevice` | Supported before connecting: a WASAPI endpoint ID (`{0.0.0.…}.{…}`) selects the playback device; empty follows the system default. Other strings are matched as IronRDP device IDs or names. |
+| `AudioCaptureDevice` | Supported before connecting, like `AudioPlaybackDevice`, for the microphone. |
+| `RequestSessionId` | `true` only: IronRDP always requests logon notifications. `false` returns `E_NOTIMPL`. |
+| `EnableMediaOptimizations` | Not supported. |
+| `IgnoreServerGeneratedMouseMoves` | Supported; see [Keyboard hotkeys and input policy](#keyboard-hotkeys-and-input-policy). |
+| `IgnoreClientSideMouseInput` | Supported; see [Keyboard hotkeys and input policy](#keyboard-hotkeys-and-input-policy). |
+| `ConnectionBarShowQualityButton` | Not supported. |
+| `RDGIsKDCProxy` | `VT_BOOL`: use the active RD Gateway's HTTPS `/KdcProxy` endpoint when no explicit proxy is configured. |
+| `KDCProxyName` | `VT_BSTR`: KDC proxy hostname with optional port; empty clears it. |
+| `ShowSessionDiagnostics` | Not supported. |
+| `ConnectToChildSession` | Not supported. |
+| `ConnectToAgentSession` | Not supported. |
+| `PhysicalDesktopWidth` | Supported before connecting: millimeters, sent in Client Core Data together with `PhysicalDesktopHeight`. Zero leaves the size unspecified. |
+| `PhysicalDesktopHeight` | Supported before connecting, like `PhysicalDesktopWidth`. |
+| `DesktopOrientation` | Supported before connecting: 0, 90, 180 or 270 degrees, sent in Client Core Data. Otherwise the orientation follows the desktop size. |
+| `DesktopScaleFactor` | Supported before connecting: 100 through 500, sent in Client Core Data and, with `UseMultimon`, for every monitor. Shares its value with `IronRdpDesktopScaleFactor`. |
+| `DeviceScaleFactor` | Supported before connecting: 100, 140 or 180, sent in Client Core Data and, with `UseMultimon`, for every monitor. |
+| `DisableCredentialsDelegation` | `VT_BOOL`: requires Restricted Admin or Remote Credential Guard when true; reads true whenever either mode is enabled. |
+| `EnableFrameBufferRedirection` | `VT_BOOL`, default false: shared framebuffer support for direct loopback VMConnect connections only. |
+| `FrameBufferRedirectionPresenter` | Not supported. |
+| `EnableRemoteEdgeBar` | Not supported. |
+| `RdpPerfLogger` | Not supported. |
+| `DisableFullScreenHotkey` | Supported; see [Keyboard hotkeys and input policy](#keyboard-hotkeys-and-input-policy). |
+| `EnableRemoteTouchVisuals` | Not supported. |
+| `DisableTouchRemoting` | Supported at any time: touch input falls back to mouse emulation instead of [MS-RDPEI] contacts. Pen input is unaffected. |
+| `DisableTouchpadAppGestureRemoting` | Not supported. |
+| `DisableTouchpadGlobalGestureRemoting` | Not supported. |
+| `MaximumTouchContacts` | Supported before connecting: 1 through 256 simultaneous contacts, advertised in the [MS-RDPEI] `CS_READY` PDU. Defaults to 10. |
+| `ZoomLevel` | Supported; see [Raw client interfaces](#raw-client-interfaces). |
+| `TouchDevicePresent` | Not supported. |
+| `DisableSeamlessLanguageBar` | Not supported. |
+| `ShowConnectionInformation` | `false` only: IronRDP has no connection information panel. `true` returns `E_NOTIMPL`. |
+| `HvSocketServiceId` | Not supported. |
+| `HvSocketEnabled` | Not supported. |
+| `WslgModeEnabled` | Not supported. |
+| `WslgSharedMemoryPath` | Not supported. |
+| `AppContainerID` | Not supported. |
+| `DisplayViewOrientation` | Not supported. |
+| `MonitorGapWidth` | Not supported. |
+| `CounterRotateTopLandscapeDisplay` | Not supported. |
+| `IgnoreCursors` | Not supported. |
+| `RdpAllowTestRecording` | Not supported. |
+| `RdpSetRecorderDLLName` | Not supported. |
+| `DisableAutoReconnectComponent` | Supported at any time: `true` turns automatic reconnection off, whatever `EnableAutoReconnect` says. |
+| `IsCollabScenario` | Not supported. |
+| `EnableZoom` | Not supported. |
+| `EnableHardwareMode` | Software only: false succeeds, true returns `E_NOTIMPL`, other types return `E_FAIL`, and reads return `E_UNEXPECTED`. |
+| `RequestUseNewOutputPresenter` | Not supported. |
+| `DisableH264HardwareDecode` | Not supported. |
+| `CorrelationId` | Not supported. |
+| `DiagnosticsInfo` | Not supported. |
+| `RDmiDiagnosticsUrl` | Not supported. |
+| `EndpointFedAuth` | Not supported. |
+| `EnableRdsAadAuth` | Not supported. |
+| `allowed security protocols` | Not supported. |
+| `HvsiPolicy` | Not supported. |
+| `RestrictedLogon` | `VT_BOOL`: enable Restricted Admin for the next connection. |
+| `RedirectedAuthentication` | `VT_BOOL`: enable Remote Credential Guard negotiation for the next connection. |
+| `UseURCP` | Not supported. |
+| `HiDefRemoteAppContainerGUID` | Not supported. |
+| `GatewayCertificateLogonAuthority` | Not supported. |
+| `MultipenRemotingSupported` | Not supported. |
+| `AllowSasSequenceTransmission` | Supported; see [Keyboard hotkeys and input policy](#keyboard-hotkeys-and-input-policy). |
+| `EnableLocationRedirection` | Supported before connecting: enables the [MS-RDPEL] location channel. Defaults to `true`. |
+| `SelectedMonitors` | Supported before connecting: indices into the local `EnumDisplayMonitors` order, separated by commas or semicolons, that `UseMultimon` sessions mirror. When the primary monitor is not selected, the first listed monitor becomes the session's primary monitor. Indices of absent monitors are ignored, but at least one must exist. Empty selects every monitor. |
+| `Workspace Id` | Not supported. |
+| `PrintingProgressMode` | Not supported. |
+| `ClientDeviceName` | Supported; see [Raw client interfaces](#raw-client-interfaces). |
+| `SuspendHeartbeatCheck` | Not supported. |
+| `ManualClipboardSyncEnabled` | `false` only: IronRDP synchronizes the clipboard automatically. `true` returns `E_NOTIMPL`. |
+| `EnableVailMonitorConfig` | Not supported. |
+| `UiaCrossMachineServices` | Not supported. |
+| `UiaRemoteMachineId` | Not supported. |
+| `AllowAxToContainerEvents` | Supported; see [Keyboard hotkeys and input policy](#keyboard-hotkeys-and-input-policy). |
+| `AllowRelativeMouseMode` | Supported; see [Keyboard hotkeys and input policy](#keyboard-hotkeys-and-input-policy). |
+| `RedirectTextProcessing` | Not supported. |
+| `RemoteAppMouseMoveInject` | Not supported. |
+| `RedirectionWarningDialogVersion` | Not supported. |
+| `RemoteApplicationAppID` | Not supported. |
+| `RemoteApplicationFile` | Not supported. |
+| `RailMode` | Read-only: whether the connection is configured for RemoteApp. |
+| `RemoteSessionId` | Read-only: the session ID the server reports with a completed logon, available from `OnLoginComplete`. It is zero until then and keeps its value after a disconnect, as in mstscax. |
+| `ServerSupportsEdgeActions` | Not supported. |
+| `ServerSupportsEdgeActions2` | Not supported. |
+| `TSGTransportIsUsed` | Not supported. |
+| `UDPTransportConnected` | Read-only: false when disconnected or UDP is disabled; `E_NOTIMPL` for an active session with UDP enabled because live transport state is unavailable. |
+
+When `UseMultimon` is on, the connection also sends GCC Client Monitor Extended Data with each monitor's orientation and desktop and device scale factors.
+The monitors' own DPI provides the scale factors unless `DesktopScaleFactor` or `DeviceScaleFactor` overrides them; the physical size of each monitor is left unspecified.
 
 ## Windowed ActiveX hosting
 
@@ -713,19 +1319,36 @@ compatibility defaults. It never serializes passwords, gateway credentials, chan
 settings, or private Microsoft state. Loading or initializing while connected or after window
 activation returns `E_UNEXPECTED` so a container cannot mutate a live session.
 
+`IPersistPropertyBag` and `IPersistPropertyBag2` load and save the non-secret settings reachable on the control's `IDispatch` by their MSTSCLib property names, for example from HTML `<param>` elements: `Server`, `Domain`, `UserName`, `DisconnectedText`, `ConnectingText`, `ConnectedStatusText`, `DesktopWidth`, `DesktopHeight`, `ColorDepth`, `FullScreen`, and `StartConnected`.
+`FullScreenTitle` can be loaded but is never saved because MSTSCLib exposes it as write-only.
+Each loaded value passes through the same property put as an Automation caller, so the bag may hold strings that coerce to the published type, and a value the control rejects fails the load instead of being ignored.
+A property absent from the bag keeps its current value.
+Loading follows the `IPersistStreamInit` rule above and returns `E_UNEXPECTED` once connected or activated; `InitNew` and `IsDirty` share the `IPersistStreamInit` state.
+Passwords, gateway credentials, and `RdpFileContents` are never read from or written to a bag.
+Microsoft's control loads only `Server`, `FullScreen`, `StartConnected`, and `RdpFileContents` and saves nothing, so a bag written by either control loads into IronRDP.
+
+`IProvideClassInfo2::GetGUID(GUIDKIND_DEFAULT_SOURCE_DISP_IID)` returns `IMsTscAxEvents` (`{336D5562-EFA8-482E-8CB3-C5C0FC7A7DB6}`) so containers can find the event interface without type information.
+`IQuickActivate` performs the container handshake in one call: it sets the client site, registers the view advise sink, advises the supplied event sink on the `IMsTscAxEvents` connection point, and reports misc status and view status.
+`SetContentExtent` and `GetContentExtent` use the `IOleObject` content extent.
+No MSTSCLib property is bindable, so the control offers no `IPropertyNotifySink` connection point and `IQuickActivate` leaves the property-notification cookie at zero.
+The control does not implement `IObjectSafety`, matching Microsoft's `*NotSafeForScripting` classes: it makes no safe-for-scripting or safe-for-initialization claim, so hosts that enforce those policies treat it as unsafe.
+
 The child window retains the decoded `RgbA32` desktop in an STA-owned top-down 32-bpp DIB section and scales that surface to the ActiveX bounds.
 The RDP worker sends tightly packed dirty regions; fully covered pending unions are coalesced, while disjoint regions retain order under a 64-event and 256 MiB pixel-data budget that backpressures the producer.
 The STA copies each region into the retained DIB by row and maps it through smart sizing and zoom to the GDI invalidation rectangle.
 The first update after activation, `ResetGraphics`, or an extent change covers the full framebuffer so resize and reactivation never depend on stale surface contents.
 Each paint composes the black letterbox areas and scaled frame into a retained client-size memory backbuffer, then copies the clipped result to the visible window so the intermediate clear is not exposed.
+Desktop and RemoteApp paints use GDI `HALFTONE` filtering when either axis shrinks, with the required brush-origin reset, rather than the default color-destructive `BLACKONWHITE` mode.
+Filtering costs more than point sampling; 1:1 and enlarged paints explicitly select `COLORONCOLOR`, even after a reduction on the same DC.
 Consumers that do not opt into dirty-region delivery keep receiving complete `RdpOutputEvent::Image` snapshots.
 
-Every connection registers the `Microsoft::Windows::RDS::Graphics` dynamic virtual channel.
-The ActiveX path supplies no H.264 decoder, so its EGFX capability advertisement is limited to `RDPGFX_CAPSET_VERSION8` with `RDPGFX_CAPS_FLAG_SMALL_CACHE`; AVC420, AVC444, and AVC444v2 are not advertised.
-The selected V8 path composes ClearCodec, Planar, uncompressed, and RemoteFX Progressive surface updates, including surface IDs, mappings, cache operations, frame ordering, and acknowledgements, into the same retained GDI framebuffer used by legacy bitmap updates.
+Every connection advertises the graphics pipeline and registers the `Microsoft::Windows::RDS::Graphics` dynamic virtual channel.
+H.264 is decoded by the Media Foundation decoder shipped with Windows, so the EGFX capability advertisement offers versions 10.7 down to 10 (AVC444 and AVC444v2), 8.1 (AVC420) and 8, all with `RDPGFX_CAPS_FLAG_SMALL_CACHE`.
+Windows editions without that decoder, such as N editions without the Media Feature Pack, advertise version 8 only.
+The negotiated path composes AVC420, AVC444, AVC444v2, ClearCodec, Planar, uncompressed, and RemoteFX Progressive surface updates, including surface IDs, mappings, cache operations, frame ordering, and acknowledgements, into the same retained GDI framebuffer used by legacy bitmap updates.
 This does not advertise the legacy RemoteFX bitmap codec from the Confirm Active capability set, enable lossy bitmap compression, or implement GPU presentation.
 `ResetGraphics` resizes the software output only when each dimension fits the protocol's 32,766-pixel limit and the complete output fits the 256 MiB compositor budget; malformed or oversized resets are rejected before allocating the session framebuffer.
-GDI remains the presentation fallback for every negotiated graphics path, and `RedirectDirectX` remains explicitly unsupported with `E_NOTIMPL`.
+GDI remains the presentation fallback for every negotiated graphics path, and DirectX redirection is not implemented: `RedirectDirectX` reads back disabled.
 
 Keyboard scan-code messages and mouse movement, buttons, extended buttons, and wheel input are
 forwarded as RDP fast-path input. The legacy
@@ -743,10 +1366,18 @@ encodings are discarded before composition and do not produce a repaint or termi
 session. The bounded truncated-Fast-Path case queues one capability-gated full-desktop recovery
 request per activation, replacing retained stale regions when the server supports Refresh Rect or
 Suppress Output.
-Remote pointer shape, visibility, and position updates are composited into that framebuffer,
-because the GDI presenter intentionally has no separate hardware-cursor overlay. This preserves
-the remote cursor through smart sizing and zoom without transferring cursor-handle ownership across
-the ActiveX host boundary.
+Remote pointers use UI-thread-owned Windows cursors, not pixels composited into the desktop framebuffer.
+Shape changes, cached shapes and pointer movement do not damage or repaint the desktop.
+The native cursor retains the server's bitmap dimensions and hotspot; smart sizing and zoom transform positions, not the cursor raster.
+The control selects the default arrow outside the remote viewport and on disconnect, honors hidden/default pointer updates, and destroys custom cursor handles when replaced or disconnected.
+Projected RemoteApp windows share that native pointer state; the connection bar and connection-health popup retain the local arrow.
+Server positions map through the desktop viewport or RemoteApp content rectangle, and the resulting local mouse message is not echoed to the server.
+Downscaled positions are limited to the available client pixels.
+Windows chooses how to display the cursor; a native handle does not guarantee a hardware cursor plane.
+
+Color, monochrome transparency and partial alpha pass through the existing pointer decoder.
+That decoder replaces legacy destination-inverting AND/XOR pixels with a checkerboard in accelerated mode, so the native cursor cannot reproduce their background-dependent inversion.
+This is a decoder limitation, not a Windows cursor limitation; the host never falls back to software cursor composition.
 
 New connections enable IronRDP's Windows-native CLIPRDR backend, which synchronizes the system
 clipboard with the remote session. Its window-bound listener stays on the ActiveX STA for the whole
@@ -811,6 +1442,15 @@ the tool never forces `FreeLibrary` while the server reports `S_FALSE`.
 ```powershell
 dotnet run --project .\crates\ironrdp-activex\tests\ironrdp-axhost --configuration Release -- `
     .\target\release\ironrdpax.dll unload --json
+```
+
+The `automation` operation verifies late-bound access without connecting.
+Through `Type.InvokeMember`, it reads and writes properties on the `AdvancedSettings9`, `TransportSettings4`, and `SecuredSettings3` objects by name, creates a static virtual channel, round-trips its options, and sends on it before connecting.
+It then repeats a property write and a method call through C# `dynamic`.
+
+```powershell
+dotnet run --project .\crates\ironrdp-activex\tests\ironrdp-axhost --configuration Release -- `
+    .\target\release\ironrdpax.dll automation --json
 ```
 
 With a locally built MsRdpEx wrapper, it also verifies the selected-backend route. Set
@@ -896,7 +1536,9 @@ Connection points retain sinks through `Advise`/`Unadvise`, enumerate correctly,
 sink for the event interface IID before retaining its `IDispatch`.
 
 This is an Automation, lifecycle, hosting, framebuffer, basic input, RemoteApp projection, persistence, static virtual-channel, default-printer redirection, and bounded read-only OLE clipboard-snapshot foundation.
-It does not implement writable or file-backed OLE clipboard exchange, monikers, serial/parallel or generic PnP/USB redirection, or arbitrary persisted designer state.
+It does not implement writable or file-backed OLE clipboard exchange, monikers, generic PnP redirection, or arbitrary persisted designer state.
 Those contracts must be added as exact ABI implementations before advertising their individual methods as supported.
 
 [MS-RDPEFS sections 3.2.5.1.9 and 3.2.5.2.2]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpefs/34d9de58-b2b5-40b6-b970-f82d4603bdb5
+
+[MS-RDPEGFX]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpegfx/

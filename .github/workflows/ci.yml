@@ -8,6 +8,12 @@ on:
     types: [opened, synchronize, reopened]
   workflow_dispatch:
 
+concurrency:
+  # Stacked PRs get two `synchronize` events per push (base and head branch), and a new push makes
+  # the previous run obsolete: keep only the latest run per PR. Other events never share a group.
+  group: ci-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
+
 env:
   # Disable incremental compilation. CI builds are often closer to from-scratch builds, as changes
   # are typically bigger than from a local edit-compile cycle.
@@ -36,18 +42,35 @@ jobs:
         run: cargo xtask check fmt -v
 
   test-settings:
-    name: Check test settings
-    runs-on: ubuntu-latest
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            name: Check test settings
+          - os: windows-latest
+            name: Test xtask [windows]
+          - os: macos-latest
+            name: Test xtask [macos]
 
     steps:
       - uses: actions/checkout@v6
+        id: checkout
         with:
           # PR checkout uses a merge commit; depth 2 includes its base parent as HEAD^1.
           fetch-depth: 2
 
       - name: Check protected settings
-        if: github.event_name == 'pull_request'
+        if: matrix.os == 'ubuntu-latest' && github.event_name == 'pull_request'
         run: cargo xtask check test-settings --base 'HEAD^1' --head 'HEAD' -v
+
+      # UNTESTED: The workspace skips the xtask harness.
+      # When changing test groups, verify one explicit run per OS on both PRs and master.
+      - name: Test xtask
+        if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
+        run: cargo test --locked -p xtask --bin xtask
 
   typos:
     name: Check typos
@@ -68,6 +91,15 @@ jobs:
       - name: typos (check)
         run: cargo xtask check typos -v
 
+      # release-binaries.yml cannot use the shared action (it checks out the release tag), so it
+      # carries a copy that must stay identical.
+      - name: Inlined prune step matches shared action
+        run: |
+          shared="$(yq '.runs.steps[] | select(.name == "Uninstall unpinned Rust toolchains") | .run' .github/actions/prune-rust-toolchains/action.yml)"
+          release="$(yq '.jobs.build.steps[] | select(.name == "Prune Rust toolchains") | .run' .github/workflows/release-binaries.yml)"
+          test -n "$shared"
+          diff -u <(echo "$shared") <(echo "$release")
+
   # TODO: Move this action to a dedicated repository.
   openai-agent:
     name: OpenAI agent action [${{ matrix.os }}]
@@ -85,7 +117,7 @@ jobs:
         run: npm ci
 
       - name: Test PR automation
-        run: node --test .github/pr-automation/automation.test.js
+        run: node --test .github/pr-automation/*.test.js
 
       - name: Run tests
         working-directory: .github/actions/openai-agent
@@ -101,7 +133,6 @@ jobs:
 
   checks:
     name: Checks [${{ matrix.os }}]
-    needs: [formatting]
     runs-on: ${{ matrix.runner }}
     strategy:
       fail-fast: false
@@ -119,11 +150,25 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v6
 
+      - name: Set up .NET
+        if: matrix.os == 'windows' && github.ref == 'refs/heads/master'
+        uses: actions/setup-dotnet@v5
+        with:
+          global-json-file: global.json
+
       - name: Install build dependencies
         uses: ./.github/actions/install-build-deps
 
+      - name: Prune Rust toolchains
+        uses: ./.github/actions/prune-rust-toolchains
+
       - name: Rust cache
         uses: Swatinem/rust-cache@v2.9.1
+        with:
+          # UNTESTED: Master must warm one cache per OS with both base and variant dependencies.
+          # Check that PR jobs restore the same key and do not rebuild those dependencies.
+          shared-key: ${{ matrix.os == 'windows' && 'checks-with-variants' || 'checks' }}
+          save-if: ${{ github.ref == 'refs/heads/master' }}
 
       - name: Binary cache
         uses: actions/cache@v5
@@ -131,16 +176,16 @@ jobs:
           path: ./.cargo/local_root/bin
           key: ${{ runner.os }}-bin-${{ github.job }}-${{ hashFiles('xtask/src/bin_version.rs') }}
 
-      # Compilation is separated from execution so we know exactly the time for each step.
+      - name: Base tests
+        if: matrix.os != 'windows' || github.ref == 'refs/heads/master'
+        run: cargo xtask check tests --group base -v
 
-      - name: Tests (compile)
-        run: cargo xtask check tests --no-run -v
-
-      - name: Tests (run)
-        run: cargo xtask check tests -v
+      - name: Feature variants
+        if: github.ref == 'refs/heads/master'
+        run: cargo xtask check tests --group feature-variants -v
 
       - name: Build ActiveX host harness
-        if: matrix.os == 'windows'
+        if: matrix.os == 'windows' && github.ref == 'refs/heads/master'
         run: dotnet build .\crates\ironrdp-activex\tests\ironrdp-axhost\IronRdpAxHost.csproj --configuration Release
 
       - name: Lints
@@ -149,27 +194,168 @@ jobs:
       - name: Dependencies
         run: cargo xtask check dependencies -v
 
+      - name: Packet captures
+        run: cargo xtask check captures -v
+
       - name: WASM (prepare)
         run: cargo xtask wasm install -v
 
       - name: WASM (check)
         run: cargo xtask wasm check -v
 
+      - name: WASM (test)
+        if: matrix.os == 'linux'
+        run: cargo xtask wasm test -v
+
+      - name: Lock files
+        run: cargo xtask check locks -v
+
+  test-groups:
+    name: Tests [${{ matrix.os }}, ${{ matrix.group }}]
+    if: github.ref != 'refs/heads/master'
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows
+            runner: windows-latest
+            group: workspace
+          - os: windows
+            runner: windows-latest
+            group: activex
+          - os: windows
+            runner: windows-latest
+            group: package-variants
+          - os: windows
+            runner: windows-latest
+            group: testsuite-variants
+          - os: linux
+            runner: ubuntu-latest
+            group: feature-variants
+          - os: macos
+            runner: macos-latest
+            group: feature-variants
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - name: Set up .NET
+        if: matrix.group == 'activex'
+        uses: actions/setup-dotnet@v5
+        with:
+          global-json-file: global.json
+
+      - name: Install build dependencies
+        uses: ./.github/actions/install-build-deps
+
+      - name: Prune Rust toolchains
+        uses: ./.github/actions/prune-rust-toolchains
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2.9.1
+        with:
+          shared-key: ${{ matrix.os == 'windows' && 'checks-with-variants' || 'checks' }}
+          save-if: false
+
+      - name: Run test group
+        run: cargo xtask check tests --group ${{ matrix.group }} -v
+
+      - name: Build ActiveX host harness
+        if: matrix.group == 'activex'
+        run: dotnet build .\crates\ironrdp-activex\tests\ironrdp-axhost\IronRdpAxHost.csproj --configuration Release
+
+      - name: Lock files
+        run: cargo xtask check locks -v
+
+  minimal-inputs:
+    name: Check minimal version inputs
+    runs-on: ubuntu-latest
+    outputs:
+      changed: ${{ steps.diff.outputs.changed }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+      - id: diff
+        shell: pwsh
+        env:
+          BEFORE: ${{ github.event.before }}
+          BASE: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          # Compare the whole PR from its merge base, or all commits in a push.
+          $range = if ($env:BASE) { "$env:BASE...$env:HEAD_SHA" } elseif ($env:BEFORE) { "$env:BEFORE..HEAD" }
+          $changed = 'true'
+          if ($range) {
+            git diff --quiet $range -- 'Cargo.toml' '*/Cargo.toml' '*.rs' '.cargo/config' '.cargo/config.toml' '*/.cargo/config' '*/.cargo/config.toml' '.github/workflows/ci.yml'
+            if ($LASTEXITCODE -eq 0) { $changed = 'false' }
+            # Missing history (such as a force push) also warrants a full check.
+          }
+          "changed=$changed" >> $env:GITHUB_OUTPUT
+          exit 0
+
+  # Checking published crates against the lowest versions their requirements accept shows that each declared floor is real.
+  # The Linux and Windows runs cover the `cfg(windows)` and `cfg(unix)` dependencies.
+  minimal-versions:
+    needs: minimal-inputs
+    if: needs.minimal-inputs.outputs.changed != 'false'
+    name: Minimal versions [${{ matrix.os }}]
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows
+            runner: windows-latest
+          - os: linux
+            runner: ubuntu-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - name: Install build dependencies
+        uses: ./.github/actions/install-build-deps
+
+      - name: Prune Rust toolchains
+        uses: ./.github/actions/prune-rust-toolchains
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2.9.1
+        with:
+          # Reserve cache space for the shared checks builds rather than older dependency versions.
+          cache-targets: false
+          save-if: ${{ github.ref == 'refs/heads/master' }}
+
+      - name: Binary cache
+        uses: actions/cache@v5
+        with:
+          path: ./.cargo/local_root/bin
+          key: ${{ runner.os }}-bin-${{ github.job }}-${{ hashFiles('xtask/src/bin_version.rs') }}
+
+      - name: Minimal versions
+        run: cargo xtask check minimal-versions -v
+
       - name: Lock files
         run: cargo xtask check locks -v
 
   fuzz:
     name: Fuzzing
-    needs: [formatting]
     runs-on: ubuntu-latest
 
     steps:
       - uses: actions/checkout@v6
 
+      - name: Prune Rust toolchains
+        uses: ./.github/actions/prune-rust-toolchains
+
       - name: Rust cache
         uses: Swatinem/rust-cache@v2.9.1
         with:
           workspaces: fuzz -> target
+          save-if: ${{ github.ref == 'refs/heads/master' }}
 
       - name: Binary cache
         uses: actions/cache@v5
@@ -189,14 +375,18 @@ jobs:
 
   web:
     name: Web Client
-    needs: [formatting]
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
 
     steps:
       - uses: actions/checkout@v6
 
+      - name: Prune Rust toolchains
+        uses: ./.github/actions/prune-rust-toolchains
+
       - name: Rust cache
         uses: Swatinem/rust-cache@v2.9.1
+        with:
+          save-if: ${{ github.ref == 'refs/heads/master' }}
 
       - name: Binary cache
         uses: actions/cache@v5
@@ -207,31 +397,43 @@ jobs:
       - name: Prepare
         run: cargo xtask web install -v
 
+      - name: Prepare replay web packages
+        run: cargo xtask web install-replay -v
+
       - name: Check
         run: cargo xtask web check -v
+
+      - name: Install replay browser
+        run: npx playwright install --with-deps chromium
+        working-directory: web-client/iron-replay-player
+
+      - name: Check replay web packages
+        run: cargo xtask web check-replay -v
+
+      - name: Check replay browser tests
+        run: npm run test:browser
+        working-directory: web-client/iron-replay-player
 
       - name: Lock files
         run: cargo xtask check locks -v
 
   ffi:
     name: FFI
-    needs: [formatting]
     runs-on: ubuntu-latest
 
     steps:
       - uses: actions/checkout@v6
 
-      - name: Rust cache
-        uses: Swatinem/rust-cache@v2.9.1
-
-      - name: Binary cache
-        uses: actions/cache@v5
+      - name: Set up .NET
+        uses: actions/setup-dotnet@v5
         with:
-          path: ./.cargo/local_root/bin
-          key: ${{ runner.os }}-bin-${{ github.job }}-${{ hashFiles('xtask/src/bin_version.rs') }}
+          global-json-file: global.json
 
-      - name: Prepare runner
-        run: cargo xtask ffi install -v
+      - name: Install native build dependencies
+        uses: ./.github/actions/install-build-deps
+
+      - name: Set up the pinned diplomat-tool
+        uses: ./.github/actions/setup-diplomat-tool
 
       - name: Build native library
         run: cargo xtask ffi build -v
@@ -242,9 +444,80 @@ jobs:
       - name: Build .NET projects
         run: cd ./ffi/dotnet && dotnet build
 
+      - name: Run .NET smoke tests
+        run: dotnet run --project ./ffi/dotnet/Devolutions.IronRdp.Tests --no-build
+
+  ffi-bindings-check:
+    name: FFI bindings reproducibility
+    runs-on: windows-latest
+
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Set up .NET
+        uses: actions/setup-dotnet@v5
+        with:
+          global-json-file: global.json
+
+      - name: Install native build dependencies
+        uses: ./.github/actions/install-build-deps
+
+      - name: Set up the pinned diplomat-tool
+        uses: ./.github/actions/setup-diplomat-tool
+
+      # The solution is built below, after the regenerated bindings pass the drift check.
+      - name: Regenerate C# bindings
+        run: cargo xtask ffi bindings --skip-dotnet-build -v
+
+      - name: Check generated binding drift
+        shell: pwsh
+        run: |
+          $paths = @(
+            "ffi/dotnet/Devolutions.IronRdp/Generated",
+            "ffi/dotnet-interop-conf.toml"
+          )
+          $changes = git status --porcelain=v1 --untracked-files=all -- $paths
+          if ($changes) {
+            [Console]::Error.WriteLine('FFI bindings are not reproducible. Regenerate them with `cargo xtask ffi install` then `cargo xtask ffi bindings` and commit the result.')
+            $changes
+            git --no-pager diff -- $paths
+            exit 1
+          }
+
+      - name: Build native library
+        run: cargo xtask ffi build -v
+
+      - name: Build IronRdp.sln
+        run: dotnet build ffi/dotnet/IronRdp.sln -c Release
+
+      - name: Run .NET smoke tests
+        run: dotnet run --project ffi/dotnet/Devolutions.IronRdp.Tests -c Release --no-build
+
+  ffi-windows-production:
+    name: FFI Windows production [${{ matrix.target }}]
+    runs-on: windows-2022
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [x86_64-pc-windows-msvc, aarch64-pc-windows-msvc]
+
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Install native build dependencies
+        uses: ./.github/actions/install-build-deps
+
+      - name: Build native library with static CRT
+        shell: pwsh
+        run: |
+          rustup target add ${{ matrix.target }}
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $Env:RUSTFLAGS = '-C target-feature=+crt-static'
+          $Env:CMAKE_TOOLCHAIN_FILE = Join-Path $PWD 'ffi/cmake/opus-static-runtime.cmake'
+          cargo build -p ffi --profile production-ffi --target ${{ matrix.target }} --locked
+
   feature-matrix-setup:
     name: feature matrix setup
-    needs: [formatting]
     runs-on: ubuntu-latest
     outputs:
       feature-matrix: ${{ steps.setup-matrix.outputs.feature-matrix }}
@@ -252,8 +525,8 @@ jobs:
     steps:
       - uses: actions/checkout@v6
 
-      - name: Rust cache
-        uses: Swatinem/rust-cache@v2.9.1
+      - name: Prune Rust toolchains
+        uses: ./.github/actions/prune-rust-toolchains
 
       - name: Setup matrix
         id: setup-matrix
@@ -263,7 +536,7 @@ jobs:
 
   feature-matrix:
     name: feature matrix [${{ matrix.case }}]
-    needs: [formatting, feature-matrix-setup]
+    needs: [feature-matrix-setup]
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -276,8 +549,13 @@ jobs:
       - name: Install build dependencies
         uses: ./.github/actions/install-build-deps
 
+      - name: Prune Rust toolchains
+        uses: ./.github/actions/prune-rust-toolchains
+
       - name: Rust cache
         uses: Swatinem/rust-cache@v2.9.1
+        with:
+          save-if: ${{ github.ref == 'refs/heads/master' }}
 
       - name: Binary cache
         uses: actions/cache@v5
@@ -297,13 +575,21 @@ jobs:
   success:
     name: Success
     if: ${{ always() }}
-    needs: [formatting, test-settings, typos, openai-agent, checks, fuzz, web, ffi, feature-matrix-setup, feature-matrix]
+    needs: [formatting, test-settings, typos, openai-agent, checks, test-groups, minimal-inputs, minimal-versions, fuzz, web, ffi, ffi-bindings-check, ffi-windows-production, feature-matrix-setup, feature-matrix]
     runs-on: ubuntu-latest
 
     steps:
       - name: Check success
+        env:
+          JOBS: ${{ toJSON(needs) }}
         run: |
-          $results = '${{ toJSON(needs.*.result) }}' | ConvertFrom-Json
-          $succeeded = $($results | Where { $_ -Ne "success" }).Count -Eq 0
-          exit $(if ($succeeded) { 0 } else { 1 })
+          $jobs = $env:JOBS | ConvertFrom-Json -AsHashtable
+          foreach ($job in $jobs.Keys) {
+            $skipTests = $env:GITHUB_REF -eq 'refs/heads/master' -and $job -eq 'test-groups'
+            $skipMinimal = $job -eq 'minimal-versions' -and $jobs['minimal-inputs'].outputs.changed -eq 'false'
+            $expected = if ($skipTests -or $skipMinimal) { 'skipped' } else { 'success' }
+            if ($jobs[$job].result -ne $expected) {
+              throw "$job ended with $($jobs[$job].result), expected $expected"
+            }
+          }
         shell: pwsh

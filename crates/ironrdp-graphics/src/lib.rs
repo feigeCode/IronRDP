@@ -2,24 +2,30 @@
 #![doc(html_logo_url = "https://cdnweb.devolutions.net/images/projects/devolutions/logos/devolutions-icon-shadow.svg")]
 #![allow(clippy::arithmetic_side_effects)] // FIXME: remove
 
+pub mod alpha;
 pub mod clearcodec;
 pub mod color_conversion;
 pub mod diff;
 pub mod dwt;
 pub mod dwt_extrapolate;
 pub mod image_processing;
+pub mod nscodec;
 pub mod pointer;
 pub mod progressive;
 pub mod quantization;
 pub mod rdp6;
 pub mod rectangle_processing;
+pub mod rfx;
 pub mod rle;
 pub mod rlgr;
 pub mod srl;
 pub mod subband_reconstruction;
 pub mod zgfx;
 
-mod utils;
+mod bit_reader;
+
+#[cfg(feature = "__test")]
+pub use bit_reader::BitReader;
 
 /// # Panics
 ///

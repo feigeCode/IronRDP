@@ -1,0 +1,11 @@
+{
+  "name": "rfx-decode-wasm",
+  "version": "0.0.0",
+  "private": true,
+  "devDependencies": {
+    "wabt": "^1.0.39"
+  },
+  "engines": {
+    "npm": ">=11.17.0"
+  }
+}
